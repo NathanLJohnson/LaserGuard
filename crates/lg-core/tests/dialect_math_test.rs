@@ -309,3 +309,28 @@ M30
     assert!((report.final_state.position.z_mm - 0.0).abs() < 1e-4);
     assert_eq!(report.final_state.positioning, PositioningMode::Absolute);
 }
+
+#[test]
+fn utf8_bom_crlf_and_negative_power_or_feedrate_are_handled() {
+    let profile = load_profile("laser_sys2_6kw_hybrid.toml");
+    let bom_crlf = "\u{feff}G21\r\nG90\r\nM8\r\nG0 X10 Y10\r\nM3 S3000\r\nG1 X60 Y10 F4000\r\nM5\r\nM9\r\nM30\r\n";
+    let ok_rep = audit_gcode(bom_crlf, &profile).unwrap();
+    assert!(ok_rep.passed, "UTF-8 BOM + CRLF should pass: {ok_rep:#?}");
+    assert!((ok_rep.telemetry.cut_distance_mm - 50.0).abs() < 1e-6);
+
+    let neg_sf = "G21 G90\nM8\nM3 S-200\nG1 X50 Y10 F-500\nM5\nM9\nM30\n";
+    let bad_rep = audit_gcode(neg_sf, &profile).unwrap();
+    assert!(!bad_rep.passed);
+    assert!(
+        bad_rep
+            .violations
+            .iter()
+            .any(|v| { v.severity == Severity::Error && v.rule == RuleCode::PowerLimitExceeded })
+    );
+    assert!(
+        bad_rep
+            .violations
+            .iter()
+            .any(|v| { v.severity == Severity::Error && v.rule == RuleCode::FeedrateExceeded })
+    );
+}

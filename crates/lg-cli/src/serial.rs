@@ -163,9 +163,11 @@ pub fn check_preflight_gate(report: &AuditReport, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Strip inline `(...)` and `;...` comments and trim whitespace from a G-code line.
+/// Strip UTF-8 BOM, inline `(...)` and `;...` comments, and non-executable tape framing
+/// (`%` delimiters and bare `O<digits>` program headers) that would trip GRBL `error:20`.
 #[must_use]
 pub fn strip_gcode_comments(raw: &str) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut out = String::with_capacity(raw.len());
     let mut paren_depth = 0_usize;
 
@@ -179,7 +181,20 @@ pub fn strip_gcode_comments(raw: &str) -> String {
         }
     }
 
-    out.trim().to_string()
+    let trimmed = out.trim();
+    if trimmed == "%" {
+        return String::new();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix('O')
+        .or_else(|| trimmed.strip_prefix('o'))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return String::new();
+    }
+
+    trimmed.to_string()
 }
 
 /// Immediately issue laser-off + GRBL feed-hold + soft-reset on the transport.
@@ -496,5 +511,16 @@ mod tests {
 
         assert!(check_preflight_gate(&report, false).is_err());
         assert!(check_preflight_gate(&report, true).is_ok());
+    }
+
+    #[test]
+    fn strip_gcode_comments_strips_bom_percent_and_program_headers() {
+        assert_eq!(strip_gcode_comments("\u{feff}G21 (metric)"), "G21");
+        assert_eq!(strip_gcode_comments("%"), "");
+        assert_eq!(strip_gcode_comments("O1001 (FLANGE PART)"), "");
+        assert_eq!(
+            strip_gcode_comments("N10 G01 X10 Y20 ; cut"),
+            "N10 G01 X10 Y20"
+        );
     }
 }

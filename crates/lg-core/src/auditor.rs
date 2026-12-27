@@ -392,6 +392,7 @@ pub fn audit_file(path: &Path, profile: &MachineProfile) -> Result<AuditReport> 
 /// Audit raw G-code source text against the provided `MachineProfile`.
 pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport> {
     profile.validate()?;
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
 
     let program = gcode::parse(source).map_err(|diags| {
         let items = diags.into_inner();
@@ -563,7 +564,16 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             if f_mm_min > max_feedrate_seen_mm_min {
                 max_feedrate_seen_mm_min = f_mm_min;
             }
-            if f_mm_min > profile.limits.max_feedrate_mm_min {
+            if f_mm_min < 0.0 {
+                violations.push(Violation {
+                    line: line_num,
+                    span: block_span,
+                    severity: Severity::Error,
+                    rule: RuleCode::FeedrateExceeded,
+                    message: format!("Negative feedrate F{f_mm_min:.1} mm/min is invalid"),
+                    block_text: block_text.clone(),
+                });
+            } else if f_mm_min > profile.limits.max_feedrate_mm_min {
                 violations.push(Violation {
                     line: line_num,
                     span: block_span,
@@ -583,7 +593,16 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             if s_val > max_power_seen {
                 max_power_seen = s_val;
             }
-            if s_val > profile.limits.max_power_s_value {
+            if s_val < 0.0 {
+                violations.push(Violation {
+                    line: line_num,
+                    span: block_span,
+                    severity: Severity::Error,
+                    rule: RuleCode::PowerLimitExceeded,
+                    message: format!("Negative laser power S{s_val:.1} is invalid"),
+                    block_text: block_text.clone(),
+                });
+            } else if s_val > profile.limits.max_power_s_value {
                 violations.push(Violation {
                     line: line_num,
                     span: block_span,

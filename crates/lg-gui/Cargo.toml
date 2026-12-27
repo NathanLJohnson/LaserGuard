@@ -1,0 +1,11 @@
+[package]
+name = "lg-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eframe = "0.38.1"
+lg-core.workspace = true

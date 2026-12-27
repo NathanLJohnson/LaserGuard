@@ -3,6 +3,11 @@ resolver = "3"
 members = [
     "crates/lg-core",
     "crates/lg-cli",
+    "crates/lg-gui",
+]
+default-members = [
+    "crates/lg-core",
+    "crates/lg-cli",
 ]
 
 [workspace.package]

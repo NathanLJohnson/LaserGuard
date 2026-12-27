@@ -10,7 +10,7 @@ pub mod profile;
 pub mod state;
 
 pub use auditor::{
-    AuditReport, BoundingBox, LineSnapshot, RuleCode, SegmentKind, Severity, SourceSpan, Telemetry,
+    AuditReport, BoundingBox, RuleCode, SegmentKind, Severity, SourceSpan, Telemetry,
     ToolpathSegment, Violation, audit_file, audit_gcode,
 };
 pub use error::{LgError, Result};
@@ -247,9 +247,10 @@ M30
     }
 
     #[test]
-    fn line_snapshots_and_arc_toolpath_segments_are_populated() {
+    fn line_states_match_source_lines_and_arc_segments_populate() {
         let profile = test_profile();
         let gcode = "\
+; header comment
 G21 G90
 M8
 G0 X120.0 Y100.0
@@ -261,25 +262,23 @@ M30
 ";
         let report = audit_gcode(gcode, &profile).unwrap();
         assert!(report.passed);
-        // Full 360° circle should be discretized into 36 segments + 1 initial rapid = 37 segments.
-        let arc_segs: Vec<_> = report.toolpath.iter().filter(|s| s.line == 5).collect();
+        assert_eq!(report.line_states.len(), report.source_lines.len());
+        assert_eq!(report.source_lines.len(), 9);
+
+        // Full 360° circle on 1-indexed line 6 should discretize into 36 Cut segments.
+        let arc_segs: Vec<_> = report
+            .segments
+            .iter()
+            .filter(|s| s.line_number == 6)
+            .collect();
         assert_eq!(arc_segs.len(), 36);
-        assert!(
-            arc_segs
-                .iter()
-                .all(|s| s.kind == SegmentKind::Cut && !s.has_error)
-        );
+        assert!(arc_segs.iter().all(|s| s.kind == SegmentKind::Cut));
 
-        // State lookup at line 3 vs line 4 vs line 6.
-        let st_line3 = report.state_at_line(3);
-        assert!(!st_line3.laser.is_on());
-        assert!((st_line3.position.x_mm - 120.0).abs() < 1e-6);
-
-        let st_line4 = report.state_at_line(4);
-        assert!(st_line4.laser.is_on());
-        assert!((st_line4.power_s - 3000.0).abs() < 1e-6);
-
-        let st_line6 = report.state_at_line(6);
-        assert!(!st_line6.laser.is_on());
+        // O(1) state lookup by 0-indexed line.
+        assert!(!report.line_states[3].laser.is_on());
+        assert!((report.line_states[3].position.x_mm - 120.0).abs() < 1e-6);
+        assert!(report.line_states[4].laser.is_on());
+        assert!((report.line_states[4].power_s - 3000.0).abs() < 1e-6);
+        assert!(!report.line_states[6].laser.is_on());
     }
 }

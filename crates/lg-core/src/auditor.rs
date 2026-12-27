@@ -102,38 +102,25 @@ pub struct Telemetry {
     pub max_feedrate_seen_mm_min: f64,
 }
 
-/// Snapshot of the machine modal state after executing a G-code block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LineSnapshot {
-    /// 1-indexed line number in the source file.
-    pub line: usize,
-    pub state: ModalState,
-}
-
 /// Classification of a 2D XY toolpath motion segment.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SegmentKind {
-    /// Rapid positioning move (`G0`).
     Rapid,
-    /// Interpolated cutting move (`G1`/`G2`/`G3`) with laser ON.
     Cut,
-    /// Interpolated move (`G1`/`G2`/`G3`) with laser OFF.
-    TravelLaserOff,
+    /// Out-of-bounds or laser-on-rapid (any `Error` violation on this line).
+    Violation,
 }
 
 /// A single 2D XY polyline segment (in millimeters) for toolpath visualization.
-#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ToolpathSegment {
-    /// 1-indexed source line number that generated this segment.
-    pub line: usize,
-    pub x1_mm: f64,
-    pub y1_mm: f64,
-    pub x2_mm: f64,
-    pub y2_mm: f64,
+    /// 1-indexed source line number.
+    pub line_number: usize,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
     pub kind: SegmentKind,
-    pub has_error: bool,
-    pub has_warning: bool,
 }
 
 /// Complete output of auditing a G-code program against a `MachineProfile`.
@@ -146,25 +133,15 @@ pub struct AuditReport {
     pub violations: Vec<Violation>,
     pub telemetry: Telemetry,
     pub final_state: ModalState,
-    #[serde(default)]
-    pub line_snapshots: Vec<LineSnapshot>,
-    #[serde(default)]
-    pub toolpath: Vec<ToolpathSegment>,
-}
-
-impl AuditReport {
-    /// Return the active modal state at a 1-indexed source line number.
-    #[must_use]
-    pub fn state_at_line(&self, line_1_indexed: usize) -> ModalState {
-        let idx = self
-            .line_snapshots
-            .partition_point(|snap| snap.line <= line_1_indexed);
-        if idx == 0 {
-            ModalState::default()
-        } else {
-            self.line_snapshots[idx - 1].state.clone()
-        }
-    }
+    /// Raw G-code lines (0-indexed; index `i` corresponds to 1-indexed line `i + 1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_lines: Vec<String>,
+    /// Modal state snapshot after executing each source line (`len == source_lines.len()`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_states: Vec<ModalState>,
+    /// Pre-computed 2D XY toolpath segments for canvas/GUI rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<ToolpathSegment>,
 }
 
 #[derive(Default)]
@@ -238,11 +215,11 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
         LgError::GcodeParse { count, details }
     })?;
 
-    let lines: Vec<&str> = source.lines().collect();
+    let source_lines: Vec<String> = source.lines().map(ToString::to_string).collect();
+    let mut line_states: Vec<Option<ModalState>> = vec![None; source_lines.len()];
+    let mut segments = Vec::new();
     let mut state = ModalState::default();
     let mut violations = Vec::new();
-    let mut line_snapshots = Vec::with_capacity(program.blocks.len());
-    let mut toolpath = Vec::new();
 
     let mut bounding_box: Option<BoundingBox> = None;
     let mut rapid_distance_mm = 0.0_f64;
@@ -261,12 +238,10 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             start: block.span.start,
             end: block.span.end(),
         };
-        let block_text = lines
+        let block_text = source_lines
             .get(line_idx)
-            .copied()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
 
         let mut words = BlockWords::default();
         let mut g_codes: Vec<u32> = Vec::new();
@@ -483,24 +458,26 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             state.position.x_mm = profile.envelope.x_min_mm;
             state.position.y_mm = profile.envelope.y_min_mm;
             state.position.z_mm = profile.envelope.z_min_mm;
-            let (block_has_error, block_has_warning) =
-                block_severity_flags(&violations[violations_before_block..]);
-            if (prev.x_mm - state.position.x_mm).hypot(prev.y_mm - state.position.y_mm) > 1e-6 {
-                toolpath.push(ToolpathSegment {
-                    line: line_num,
-                    x1_mm: prev.x_mm,
-                    y1_mm: prev.y_mm,
-                    x2_mm: state.position.x_mm,
-                    y2_mm: state.position.y_mm,
-                    kind: SegmentKind::Rapid,
-                    has_error: block_has_error,
-                    has_warning: block_has_warning,
+            let has_error = violations[violations_before_block..]
+                .iter()
+                .any(|v| v.severity == Severity::Error);
+            if (prev.x_mm, prev.y_mm) != (state.position.x_mm, state.position.y_mm) {
+                segments.push(ToolpathSegment {
+                    line_number: line_num,
+                    x1: prev.x_mm,
+                    y1: prev.y_mm,
+                    x2: state.position.x_mm,
+                    y2: state.position.y_mm,
+                    kind: if has_error {
+                        SegmentKind::Violation
+                    } else {
+                        SegmentKind::Rapid
+                    },
                 });
             }
-            line_snapshots.push(LineSnapshot {
-                line: line_num,
-                state: state.clone(),
-            });
+            if let Some(slot) = line_states.get_mut(line_idx) {
+                *slot = Some(state.clone());
+            }
             continue;
         }
 
@@ -677,17 +654,18 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                 }
             }
 
-            let segment_kind = if state.motion == MotionMode::Rapid {
+            let block_has_error = violations[violations_before_block..]
+                .iter()
+                .any(|v| v.severity == Severity::Error);
+            let segment_kind = if block_has_error {
+                SegmentKind::Violation
+            } else if state.motion == MotionMode::Rapid {
                 SegmentKind::Rapid
-            } else if state.laser.is_on() {
-                SegmentKind::Cut
             } else {
-                SegmentKind::TravelLaserOff
+                SegmentKind::Cut
             };
-            let (block_has_error, block_has_warning) =
-                block_severity_flags(&violations[violations_before_block..]);
             push_toolpath_segments(
-                &mut toolpath,
+                &mut segments,
                 line_num,
                 state.motion,
                 prev,
@@ -696,21 +674,28 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                 j_mm,
                 r_mm,
                 segment_kind,
-                block_has_error,
-                block_has_warning,
             );
 
             state.position = next;
         }
 
-        line_snapshots.push(LineSnapshot {
-            line: line_num,
-            state: state.clone(),
-        });
+        if let Some(slot) = line_states.get_mut(line_idx) {
+            *slot = Some(state.clone());
+        }
+    }
+
+    // Forward-fill blank/comment lines so line_states.len() == source_lines.len() with O(1) lookup.
+    let mut filled_states = Vec::with_capacity(source_lines.len());
+    let mut running = ModalState::default();
+    for slot in line_states {
+        if let Some(s) = slot {
+            running = s;
+        }
+        filled_states.push(running.clone());
     }
 
     // Rule 4: Missing Safety Framing (Warnings at EOF)
-    let eof_line = lines.len().max(1);
+    let eof_line = source_lines.len().max(1);
     let eof_span = SourceSpan {
         start: source.len(),
         end: source.len(),
@@ -784,25 +769,16 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             max_feedrate_seen_mm_min,
         },
         final_state: state,
-        line_snapshots,
-        toolpath,
+        source_lines,
+        line_states: filled_states,
+        segments,
     })
-}
-
-fn block_severity_flags(block_violations: &[Violation]) -> (bool, bool) {
-    let has_error = block_violations
-        .iter()
-        .any(|v| v.severity == Severity::Error);
-    let has_warning = block_violations
-        .iter()
-        .any(|v| v.severity == Severity::Warning);
-    (has_error, has_warning)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_toolpath_segments(
     out: &mut Vec<ToolpathSegment>,
-    line: usize,
+    line_number: usize,
     motion: MotionMode,
     prev: crate::state::Position,
     next: crate::state::Position,
@@ -810,8 +786,6 @@ fn push_toolpath_segments(
     j_mm: Option<f64>,
     r_mm: Option<f64>,
     kind: SegmentKind,
-    has_error: bool,
-    has_warning: bool,
 ) {
     if matches!(motion, MotionMode::ArcCw | MotionMode::ArcCcw)
         && (i_mm.is_some() || j_mm.is_some())
@@ -848,14 +822,12 @@ fn push_toolpath_segments(
                     (cx + radius * angle.cos(), cy + radius * angle.sin())
                 };
                 out.push(ToolpathSegment {
-                    line,
-                    x1_mm: sx,
-                    y1_mm: sy,
-                    x2_mm: ex,
-                    y2_mm: ey,
+                    line_number,
+                    x1: sx,
+                    y1: sy,
+                    x2: ex,
+                    y2: ey,
                     kind,
-                    has_error,
-                    has_warning,
                 });
                 sx = ex;
                 sy = ey;
@@ -910,14 +882,12 @@ fn push_toolpath_segments(
                     (cx + radius * angle.cos(), cy + radius * angle.sin())
                 };
                 out.push(ToolpathSegment {
-                    line,
-                    x1_mm: sx,
-                    y1_mm: sy,
-                    x2_mm: ex,
-                    y2_mm: ey,
+                    line_number,
+                    x1: sx,
+                    y1: sy,
+                    x2: ex,
+                    y2: ey,
                     kind,
-                    has_error,
-                    has_warning,
                 });
                 sx = ex;
                 sy = ey;
@@ -926,16 +896,14 @@ fn push_toolpath_segments(
         }
     }
 
-    if (next.x_mm - prev.x_mm).hypot(next.y_mm - prev.y_mm) > 1e-6 {
+    if (prev.x_mm, prev.y_mm) != (next.x_mm, next.y_mm) {
         out.push(ToolpathSegment {
-            line,
-            x1_mm: prev.x_mm,
-            y1_mm: prev.y_mm,
-            x2_mm: next.x_mm,
-            y2_mm: next.y_mm,
+            line_number,
+            x1: prev.x_mm,
+            y1: prev.y_mm,
+            x2: next.x_mm,
+            y2: next.y_mm,
             kind,
-            has_error,
-            has_warning,
         });
     }
 }
@@ -983,7 +951,6 @@ fn compute_segment_distance(
         return linear_dist;
     }
 
-    // Planar XY arc length from incremental center offset (I, J)
     if i_mm.is_some() || j_mm.is_some() {
         let i = i_mm.unwrap_or(0.0);
         let j = j_mm.unwrap_or(0.0);
@@ -1006,7 +973,6 @@ fn compute_segment_distance(
         }
     }
 
-    // Fallback to radius-specified arc (R)
     if let Some(r_raw) = r_mm {
         let radius = r_raw.abs();
         let chord_xy = (dx * dx + dy * dy).sqrt();

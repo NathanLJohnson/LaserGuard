@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use lg_core::{AuditReport, MachineProfile, Severity, audit_file, audit_gcode};
+use lg_core::{AuditReport, MachineProfile, Severity, audit_file};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -92,13 +92,15 @@ fn run() -> Result<ExitCode> {
         Commands::Tui { file, profile } => {
             let machine_profile = MachineProfile::from_path(&profile)
                 .with_context(|| format!("could not load profile '{}'", profile.display()))?;
-            let source = std::fs::read_to_string(&file)
-                .with_context(|| format!("could not read G-code '{}'", file.display()))?;
-            let report = audit_gcode(&source, &machine_profile)
+            let report = audit_file(&file, &machine_profile)
                 .with_context(|| format!("could not audit G-code '{}'", file.display()))?;
+            let file_name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| file.display().to_string());
 
-            let app = tui::TuiApp::new(&file, &source, machine_profile, report);
-            app.run_terminal()?;
+            tui::run_tui(report, machine_profile, file_name)?;
             Ok(ExitCode::SUCCESS)
         }
     }

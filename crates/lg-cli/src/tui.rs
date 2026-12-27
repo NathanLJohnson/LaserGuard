@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lg_core::{
-    AuditReport, LaserState, MachineProfile, MotionMode, PositioningMode, SegmentKind, Severity,
-    Units, Violation,
+    AuditReport, LaserState, MachineProfile, ModalState, MotionMode, PositioningMode, SegmentKind,
+    Severity, Units, Violation,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -16,625 +15,173 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points, Rectangle};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
-/// Canvas zoom mode: fit around the cut toolpath or show the full machine bed envelope.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ViewportFit {
-    Toolpath,
-    MachineBed,
-}
-
-impl ViewportFit {
-    const fn toggle(self) -> Self {
-        match self {
-            Self::Toolpath => Self::MachineBed,
-            Self::MachineBed => Self::Toolpath,
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Toolpath => "Fit: Toolpath",
-            Self::MachineBed => "Fit: Bed",
-        }
-    }
-}
-
-/// Interactive state for the `laser-guard` Phase 2 TUI dashboard.
-pub struct TuiApp {
-    file_label: String,
-    source_lines: Vec<String>,
-    profile: MachineProfile,
-    report: AuditReport,
+/// Application state for the interactive `ratatui` pre-flight dashboard.
+pub struct AppState {
+    pub report: AuditReport,
+    pub profile: MachineProfile,
+    pub file_name: String,
+    pub list_state: ListState,
+    pub zoom_to_part: bool,
+    pub violation_lines: Vec<usize>,
     line_violations: HashMap<usize, Vec<usize>>,
-    violation_lines: Vec<usize>,
-    selected_line: usize,
-    list_state: ListState,
-    fit_mode: ViewportFit,
-    marker: Marker,
-    show_rapids: bool,
     should_quit: bool,
 }
 
-impl TuiApp {
-    /// Construct a `TuiApp` from already-loaded source text, profile, and audit report.
+impl AppState {
+    /// Build a new `AppState` initialized to line 0.
     #[must_use]
-    pub fn new(
-        file_path: &Path,
-        source: &str,
-        profile: MachineProfile,
-        report: AuditReport,
-    ) -> Self {
-        let mut source_lines: Vec<String> = source.lines().map(ToString::to_string).collect();
-        if source_lines.is_empty() {
-            source_lines.push(String::new());
-        }
-
+    pub fn new(report: AuditReport, profile: MachineProfile, file_name: String) -> Self {
+        let line_count = report.source_lines.len().max(1);
         let mut line_violations: HashMap<usize, Vec<usize>> = HashMap::new();
         for (idx, violation) in report.violations.iter().enumerate() {
             let line_0 = violation
                 .line
                 .saturating_sub(1)
-                .min(source_lines.len().saturating_sub(1));
+                .min(line_count.saturating_sub(1));
             line_violations.entry(line_0).or_default().push(idx);
         }
 
         let mut violation_lines: Vec<usize> = line_violations.keys().copied().collect();
         violation_lines.sort_unstable();
+        violation_lines.dedup();
 
-        // Start cursor on the first violation line if any exist, otherwise line 0.
-        let initial_line = violation_lines.first().copied().unwrap_or(0);
         let mut list_state = ListState::default();
-        list_state.select(Some(initial_line));
-
-        let file_label = file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| file_path.display().to_string());
+        list_state.select(Some(0));
 
         Self {
-            file_label,
-            source_lines,
-            profile,
             report,
-            line_violations,
-            violation_lines,
-            selected_line: initial_line,
+            profile,
+            file_name,
             list_state,
-            fit_mode: ViewportFit::Toolpath,
-            marker: Marker::Braille,
-            show_rapids: true,
+            zoom_to_part: false,
+            violation_lines,
+            line_violations,
             should_quit: false,
         }
     }
 
-    /// Launch the interactive terminal UI, guaranteeing terminal restoration on exit.
-    pub fn run_terminal(mut self) -> Result<()> {
-        ratatui::run(|terminal| -> Result<()> {
-            while !self.should_quit {
-                terminal
-                    .draw(|frame| self.render(frame))
-                    .context("failed to draw TUI frame")?;
-
-                if event::poll(Duration::from_millis(100)).context("failed polling events")?
-                    && let Event::Key(key) = event::read().context("failed reading event")?
-                    && key.kind == KeyEventKind::Press
-                {
-                    self.handle_key(key);
-                }
-            }
-            Ok(())
-        })
+    /// Return the currently selected 0-indexed line number.
+    #[must_use]
+    pub fn selected_line(&self) -> usize {
+        self.list_state.selected().unwrap_or(0)
     }
 
-    /// Handle a single key press event.
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
-            return;
-        }
-
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::PageDown => self.move_selection(15),
-            KeyCode::PageUp => self.move_selection(-15),
-            KeyCode::Home | KeyCode::Char('g') => self.select_line(0),
-            KeyCode::End | KeyCode::Char('G') => {
-                self.select_line(self.source_lines.len().saturating_sub(1));
-            }
-            KeyCode::Char('n') => self.jump_next_violation(),
-            KeyCode::Char('N') | KeyCode::Char('p') => self.jump_prev_violation(),
-            KeyCode::Char('z') => self.fit_mode = self.fit_mode.toggle(),
-            KeyCode::Char('r') => self.show_rapids = !self.show_rapids,
-            KeyCode::Char('m') => self.cycle_marker(),
-            _ => {}
-        }
+    fn max_line_index(&self) -> usize {
+        self.report.source_lines.len().saturating_sub(1)
     }
 
-    fn select_line(&mut self, line_0: usize) {
-        let max_idx = self.source_lines.len().saturating_sub(1);
-        self.selected_line = line_0.min(max_idx);
-        self.list_state.select(Some(self.selected_line));
+    fn select_index(&mut self, idx: usize) {
+        self.list_state.select(Some(idx.min(self.max_line_index())));
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        let max_idx = self.source_lines.len().saturating_sub(1);
-        let next = if delta.is_negative() {
-            self.selected_line.saturating_sub(delta.unsigned_abs())
-        } else {
-            self.selected_line
-                .saturating_add(delta.unsigned_abs())
-                .min(max_idx)
-        };
-        self.select_line(next);
+    pub fn select_next(&mut self) {
+        let next = self.selected_line().saturating_add(1);
+        self.select_index(next);
     }
 
-    fn jump_next_violation(&mut self) {
+    pub fn select_prev(&mut self) {
+        let prev = self.selected_line().saturating_sub(1);
+        self.select_index(prev);
+    }
+
+    pub fn page_down(&mut self, n: usize) {
+        let next = self.selected_line().saturating_add(n);
+        self.select_index(next);
+    }
+
+    pub fn page_up(&mut self, n: usize) {
+        let prev = self.selected_line().saturating_sub(n);
+        self.select_index(prev);
+    }
+
+    pub fn jump_next_violation(&mut self) {
         if self.violation_lines.is_empty() {
             return;
         }
+        let current = self.selected_line();
         let target = self
             .violation_lines
             .iter()
             .copied()
-            .find(|&l| l > self.selected_line)
+            .find(|&l| l > current)
             .unwrap_or(self.violation_lines[0]);
-        self.select_line(target);
+        self.select_index(target);
     }
 
-    fn jump_prev_violation(&mut self) {
+    pub fn jump_prev_violation(&mut self) {
         if self.violation_lines.is_empty() {
             return;
         }
+        let current = self.selected_line();
         let target = self
             .violation_lines
             .iter()
             .rev()
             .copied()
-            .find(|&l| l < self.selected_line)
+            .find(|&l| l < current)
             .unwrap_or(self.violation_lines[self.violation_lines.len() - 1]);
-        self.select_line(target);
+        self.select_index(target);
     }
 
-    fn cycle_marker(&mut self) {
-        self.marker = match self.marker {
-            Marker::Braille => Marker::HalfBlock,
-            Marker::HalfBlock => Marker::Dot,
-            _ => Marker::Braille,
-        };
+    pub fn toggle_zoom(&mut self) {
+        self.zoom_to_part = !self.zoom_to_part;
     }
 
-    const fn marker_label(&self) -> &'static str {
-        match self.marker {
-            Marker::Braille => "Braille",
-            Marker::HalfBlock => "HalfBlock",
-            Marker::Dot => "Dot",
-            _ => "Other",
-        }
-    }
-
-    /// Render the full dashboard into a `ratatui::Frame`.
-    pub fn render(&mut self, frame: &mut Frame) {
-        let root_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(10),
-                Constraint::Length(1),
-            ])
-            .split(frame.area());
-
-        self.render_header(frame, root_chunks[0]);
-
-        let body = root_chunks[1];
-        if body.width >= 90 {
-            let main_cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(body);
-
-            let right_rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-                .split(main_cols[1]);
-
-            self.render_gcode_pane(frame, main_cols[0]);
-            self.render_canvas(frame, right_rows[0]);
-            self.render_inspector(frame, right_rows[1]);
-        } else {
-            // Compact vertical layout for narrow terminals (e.g., Android Termux portrait).
-            let stacked = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Percentage(38),
-                    Constraint::Percentage(37),
-                    Constraint::Percentage(25),
-                ])
-                .split(body);
-
-            self.render_canvas(frame, stacked[0]);
-            self.render_gcode_pane(frame, stacked[1]);
-            self.render_inspector(frame, stacked[2]);
-        }
-
-        self.render_footer(frame, root_chunks[2]);
-    }
-
-    fn render_header(&self, frame: &mut Frame, area: Rect) {
-        let (status_text, status_style) = if self.report.passed {
-            (
-                " PASS ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (
-                " FAIL ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Red)
-                    .add_modifier(Modifier::BOLD),
-            )
-        };
-
-        let header_line = Line::from(vec![
-            Span::styled(
-                " laser-guard ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(status_text, status_style),
-            Span::raw(format!(
-                "  File: {}  |  Profile: {}  |  ",
-                self.file_label, self.report.profile_name
-            )),
-            Span::styled(
-                format!("{} ERR", self.report.error_count),
-                Style::default()
-                    .fg(if self.report.error_count > 0 {
-                        Color::Red
-                    } else {
-                        Color::Green
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" / "),
-            Span::styled(
-                format!("{} WARN", self.report.warning_count),
-                Style::default()
-                    .fg(if self.report.warning_count > 0 {
-                        Color::Yellow
-                    } else {
-                        Color::Green
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-
-        let header = Paragraph::new(header_line).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Pre-Flight Auditor "),
-        );
-        frame.render_widget(header, area);
-    }
-
-    fn render_gcode_pane(&mut self, frame: &mut Frame, area: Rect) {
-        let line_num_width = self.source_lines.len().to_string().len().max(3);
-
-        let items: Vec<ListItem> = self
-            .source_lines
-            .iter()
-            .enumerate()
-            .map(|(idx, text)| {
-                let severity = self.highest_severity_at(idx);
-                let (badge, line_style) = match severity {
-                    Some(Severity::Error) => (
-                        "E",
-                        Style::default()
-                            .fg(Color::LightRed)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Some(Severity::Warning) => ("W", Style::default().fg(Color::Yellow)),
-                    None => (" ", Style::default().fg(Color::Gray)),
-                };
-
-                let badge_style = match severity {
-                    Some(Severity::Error) => Style::default()
-                        .fg(Color::White)
-                        .bg(Color::Red)
-                        .add_modifier(Modifier::BOLD),
-                    Some(Severity::Warning) => Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                    None => Style::default().fg(Color::DarkGray),
-                };
-
-                let line = Line::from(vec![
-                    Span::styled(format!(" {badge} "), badge_style),
-                    Span::styled(
-                        format!("{:>width$} │ ", idx + 1, width = line_num_width),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(text.as_str(), line_style),
-                ]);
-                ListItem::new(line)
-            })
-            .collect();
-
-        let title = format!(
-            " G-Code (line {}/{}) ",
-            self.selected_line + 1,
-            self.source_lines.len()
-        );
-        let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .highlight_style(
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("▶");
-
-        frame.render_stateful_widget(list, area, &mut self.list_state);
-    }
-
-    fn render_canvas(&self, frame: &mut Frame, area: Rect) {
-        let (x_bounds, y_bounds) = self.compute_canvas_bounds(area);
-        let selected_1_indexed = self.selected_line + 1;
-        let current_state = self.report.state_at_line(selected_1_indexed);
-        let cur_x = current_state.position.x_mm;
-        let cur_y = current_state.position.y_mm;
-
-        let span_x = (x_bounds[1] - x_bounds[0]).max(1.0);
-        let span_y = (y_bounds[1] - y_bounds[0]).max(1.0);
-        let cross_r_x = span_x * 0.025;
-        let cross_r_y = span_y * 0.025;
-
-        let rapids_tag = if self.show_rapids {
-            "Rapids: ON"
-        } else {
-            "Rapids: OFF"
-        };
-        let title = format!(
-            " 2D XY Toolpath [{} | {} | {}] ",
-            self.fit_mode.label(),
-            self.marker_label(),
-            rapids_tag
-        );
-
-        let env = &self.profile.envelope;
-        let bed_w = (env.x_max_mm - env.x_min_mm).max(0.0);
-        let bed_h = (env.y_max_mm - env.y_min_mm).max(0.0);
-
-        let canvas = Canvas::default()
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .marker(self.marker)
-            .x_bounds(x_bounds)
-            .y_bounds(y_bounds)
-            .paint(|ctx| {
-                // Machine travel envelope rectangle.
-                ctx.draw(&Rectangle {
-                    x: env.x_min_mm,
-                    y: env.y_min_mm,
-                    width: bed_w,
-                    height: bed_h,
-                    color: Color::DarkGray,
-                });
-
-                // Toolpath segments: draw rapids first, then cuts, then errors, then active line.
-                for seg in &self.report.toolpath {
-                    if seg.kind == SegmentKind::Rapid && !self.show_rapids && !seg.has_error {
-                        continue;
-                    }
-                    let color = if seg.line == selected_1_indexed {
-                        Color::Magenta
-                    } else if seg.has_error {
-                        Color::LightRed
-                    } else if seg.has_warning {
-                        Color::Yellow
-                    } else {
-                        match seg.kind {
-                            SegmentKind::Rapid => Color::Cyan,
-                            SegmentKind::Cut => Color::Green,
-                            SegmentKind::TravelLaserOff => Color::Gray,
-                        }
-                    };
-                    ctx.draw(&CanvasLine {
-                        x1: seg.x1_mm,
-                        y1: seg.y1_mm,
-                        x2: seg.x2_mm,
-                        y2: seg.y2_mm,
-                        color,
-                    });
+    /// Handle a single `KeyEvent` (callers should filter to `KeyEventKind::Press`).
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => {
+                    self.should_quit = true;
+                    return;
                 }
-
-                ctx.layer();
-
-                // Active laser head crosshair at selected line position.
-                ctx.draw(&CanvasLine {
-                    x1: cur_x - cross_r_x,
-                    y1: cur_y,
-                    x2: cur_x + cross_r_x,
-                    y2: cur_y,
-                    color: Color::Yellow,
-                });
-                ctx.draw(&CanvasLine {
-                    x1: cur_x,
-                    y1: cur_y - cross_r_y,
-                    x2: cur_x,
-                    y2: cur_y + cross_r_y,
-                    color: Color::Yellow,
-                });
-                let head = [(cur_x, cur_y)];
-                ctx.draw(&Points {
-                    coords: &head,
-                    color: Color::LightMagenta,
-                });
-            });
-
-        frame.render_widget(canvas, area);
-    }
-
-    fn render_inspector(&self, frame: &mut Frame, area: Rect) {
-        let selected_1_indexed = self.selected_line + 1;
-        let st = self.report.state_at_line(selected_1_indexed);
-
-        let units_str = match st.units {
-            Units::Millimeters => "G21 (mm)",
-            Units::Inches => "G20 (in→mm)",
-        };
-        let pos_str = match st.positioning {
-            PositioningMode::Absolute => "G90 (ABS)",
-            PositioningMode::Incremental => "G91 (INC)",
-        };
-        let motion_str = match st.motion {
-            MotionMode::Rapid => "G0 RAPID",
-            MotionMode::Linear => "G1 LINEAR",
-            MotionMode::ArcCw => "G2 ARC CW",
-            MotionMode::ArcCcw => "G3 ARC CCW",
-        };
-        let (laser_str, laser_color) = match st.laser {
-            LaserState::Off => ("OFF (M5)", Color::DarkGray),
-            LaserState::OnConstant => ("ON  (M3)", Color::LightRed),
-            LaserState::OnDynamic => ("ON  (M4)", Color::LightRed),
-        };
-
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("Pos:   ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "X={:.2}  Y={:.2}  Z={:.2} mm  A={:.1}°",
-                        st.position.x_mm, st.position.y_mm, st.position.z_mm, st.position.a_deg
-                    ),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Modal: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{units_str}  |  {pos_str}  |  {motion_str}")),
-            ]),
-            Line::from(vec![
-                Span::styled("Laser: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    laser_str,
-                    Style::default()
-                        .fg(laser_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(format!(
-                    "  |  S={:.1}  |  F={:.1} mm/min  |  Air: {}  |  Homed: {}",
-                    st.power_s,
-                    st.feedrate_mm_min,
-                    if st.air_assist_on { "ON" } else { "OFF" },
-                    if st.is_homed { "YES" } else { "NO" }
-                )),
-            ]),
-        ];
-
-        // Telemetry line
-        let tel = &self.report.telemetry;
-        lines.push(Line::from(vec![
-            Span::styled("Stats: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(
-                "Cut {:.1} mm | Rapid {:.1} mm | Pierces {} | Peak S{:.0} | Est {:.1}s",
-                tel.cut_distance_mm,
-                tel.rapid_distance_mm,
-                tel.pierce_count,
-                tel.max_power_seen,
-                tel.estimated_time_sec
-            )),
-        ]));
-
-        // Violations for the currently selected line (or global summary)
-        lines.push(Line::raw(""));
-        let active_violations = self.violations_at(self.selected_line);
-        if active_violations.is_empty() {
-            if self.report.violations.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "✓ No violations in this program.",
-                    Style::default().fg(Color::Green),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "No violations on line {}. Press 'n'/'N' to jump across {} flagged line(s).",
-                        selected_1_indexed,
-                        self.violation_lines.len()
-                    ),
-                    Style::default().fg(Color::Gray),
-                )));
-            }
-        } else {
-            for v in active_violations {
-                let (tag, color) = match v.severity {
-                    Severity::Error => ("[ERROR]", Color::LightRed),
-                    Severity::Warning => ("[WARN] ", Color::Yellow),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{tag} "),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(v.message.as_str(), Style::default().fg(color)),
-                ]));
+                KeyCode::Char('d') => {
+                    self.page_down(20);
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.page_up(20);
+                    return;
+                }
+                _ => {}
             }
         }
 
-        let inspector = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default().borders(Borders::ALL).title(format!(
-                " Live Modal Inspector (line {selected_1_indexed}) "
-            )),
-        );
-        frame.render_widget(inspector, area);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('j') | KeyCode::Down => self.select_next(),
+            KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
+            KeyCode::PageDown => self.page_down(20),
+            KeyCode::PageUp => self.page_up(20),
+            KeyCode::Home | KeyCode::Char('g') => self.select_index(0),
+            KeyCode::End | KeyCode::Char('G') => self.select_index(self.max_line_index()),
+            KeyCode::Char('n') => self.jump_next_violation(),
+            KeyCode::Char('N') => self.jump_prev_violation(),
+            KeyCode::Char('z') => self.toggle_zoom(),
+            _ => {}
+        }
     }
 
-    fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let footer = Paragraph::new(Line::from(vec![
-            Span::styled(" ↑/↓/j/k ", Style::default().fg(Color::Cyan)),
-            Span::raw("Scroll  "),
-            Span::styled(" n/N ", Style::default().fg(Color::Cyan)),
-            Span::raw("Next/Prev Violation  "),
-            Span::styled(" z ", Style::default().fg(Color::Cyan)),
-            Span::raw("Fit Bed/Toolpath  "),
-            Span::styled(" r ", Style::default().fg(Color::Cyan)),
-            Span::raw("Toggle Rapids  "),
-            Span::styled(" m ", Style::default().fg(Color::Cyan)),
-            Span::raw("Marker  "),
-            Span::styled(" g/G ", Style::default().fg(Color::Cyan)),
-            Span::raw("Top/End  "),
-            Span::styled(" q ", Style::default().fg(Color::Cyan)),
-            Span::raw("Quit"),
-        ]))
-        .style(Style::default().bg(Color::Black).fg(Color::Gray));
-
-        frame.render_widget(footer, area);
+    fn current_modal_state(&self) -> ModalState {
+        self.report
+            .line_states
+            .get(self.selected_line())
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn highest_severity_at(&self, line_0: usize) -> Option<Severity> {
         let indices = self.line_violations.get(&line_0)?;
-        let mut found_warning = false;
+        let mut saw_warning = false;
         for &idx in indices {
             if let Some(v) = self.report.violations.get(idx) {
                 match v.severity {
                     Severity::Error => return Some(Severity::Error),
-                    Severity::Warning => found_warning = true,
+                    Severity::Warning => saw_warning = true,
                 }
             }
         }
-        if found_warning {
+        if saw_warning {
             Some(Severity::Warning)
         } else {
             None
@@ -653,39 +200,54 @@ impl TuiApp {
             .unwrap_or_default()
     }
 
-    fn compute_canvas_bounds(&self, area: Rect) -> ([f64; 2], [f64; 2]) {
+    /// Compute finite `[min, max]` X and Y bounds for the 2D XY canvas.
+    #[must_use]
+    pub fn canvas_bounds(&self, area: Rect) -> ([f64; 2], [f64; 2]) {
         let env = &self.profile.envelope;
-        let (mut min_x, mut max_x, mut min_y, mut max_y) = match self.fit_mode {
-            ViewportFit::MachineBed => (env.x_min_mm, env.x_max_mm, env.y_min_mm, env.y_max_mm),
-            ViewportFit::Toolpath => {
-                if let Some(bb) = self.report.telemetry.bounding_box {
-                    (bb.x_min_mm, bb.x_max_mm, bb.y_min_mm, bb.y_max_mm)
-                } else {
-                    (env.x_min_mm, env.x_max_mm, env.y_min_mm, env.y_max_mm)
-                }
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = if self.zoom_to_part {
+            if let Some(bb) = self.report.telemetry.bounding_box {
+                (bb.x_min_mm, bb.x_max_mm, bb.y_min_mm, bb.y_max_mm)
+            } else {
+                (env.x_min_mm, env.x_max_mm, env.y_min_mm, env.y_max_mm)
             }
+        } else {
+            let mut bx_min = env.x_min_mm;
+            let mut bx_max = env.x_max_mm;
+            let mut by_min = env.y_min_mm;
+            let mut by_max = env.y_max_mm;
+            if let Some(bb) = self.report.telemetry.bounding_box {
+                bx_min = bx_min.min(bb.x_min_mm);
+                bx_max = bx_max.max(bb.x_max_mm);
+                by_min = by_min.min(bb.y_min_mm);
+                by_max = by_max.max(bb.y_max_mm);
+            }
+            (bx_min, bx_max, by_min, by_max)
         };
 
-        // Always include OOB toolpath points even in MachineBed mode so violations remain visible.
-        if self.fit_mode == ViewportFit::MachineBed
-            && let Some(bb) = self.report.telemetry.bounding_box
-        {
-            min_x = min_x.min(bb.x_min_mm);
-            max_x = max_x.max(bb.x_max_mm);
-            min_y = min_y.min(bb.y_min_mm);
-            max_y = max_y.max(bb.y_max_mm);
+        // Guard against zero-width / zero-height or non-finite bounds.
+        if !min_x.is_finite() || !max_x.is_finite() {
+            min_x = 0.0;
+            max_x = 100.0;
+        }
+        if !min_y.is_finite() || !max_y.is_finite() {
+            min_y = 0.0;
+            max_y = 100.0;
         }
 
-        let raw_w = (max_x - min_x).max(10.0);
-        let raw_h = (max_y - min_y).max(10.0);
-        let pad_x = raw_w * 0.08;
-        let pad_y = raw_h * 0.08;
-        min_x -= pad_x;
-        max_x += pad_x;
-        min_y -= pad_y;
-        max_y += pad_y;
+        let raw_w = (max_x - min_x).abs().max(10.0);
+        let raw_h = (max_y - min_y).abs().max(10.0);
+        let pad_frac = if self.zoom_to_part { 0.05 } else { 0.04 };
+        let pad_x = raw_w * pad_frac;
+        let pad_y = raw_h * pad_frac;
 
-        // Preserve 1:1 physical aspect ratio inside terminal cells (~2:1 height-to-width ratio).
+        let cx = (min_x + max_x) / 2.0;
+        let cy = (min_y + max_y) / 2.0;
+        min_x = cx - raw_w / 2.0 - pad_x;
+        max_x = cx + raw_w / 2.0 + pad_x;
+        min_y = cy - raw_h / 2.0 - pad_y;
+        max_y = cy + raw_h / 2.0 + pad_y;
+
+        // Preserve 1:1 physical aspect ratio inside terminal cells (~2:1 height-to-width).
         let inner_w = f64::from(area.width.saturating_sub(2).max(1));
         let inner_h = f64::from(area.height.saturating_sub(2).max(1)) * 2.0;
         let target_aspect = inner_w / inner_h;
@@ -695,13 +257,11 @@ impl TuiApp {
         let cur_aspect = cur_w / cur_h;
 
         if cur_aspect < target_aspect {
-            let needed_w = cur_h * target_aspect;
-            let extra = (needed_w - cur_w) / 2.0;
+            let extra = (cur_h * target_aspect - cur_w) / 2.0;
             min_x -= extra;
             max_x += extra;
         } else {
-            let needed_h = cur_w / target_aspect;
-            let extra = (needed_h - cur_h) / 2.0;
+            let extra = (cur_w / target_aspect - cur_h) / 2.0;
             min_y -= extra;
             max_y += extra;
         }
@@ -710,94 +270,402 @@ impl TuiApp {
     }
 }
 
+/// Launch the interactive TUI event loop with guaranteed terminal cleanup on exit or panic.
+pub fn run_tui(report: AuditReport, profile: MachineProfile, file_name: String) -> Result<()> {
+    let mut app = AppState::new(report, profile, file_name);
+    ratatui::run(|terminal| -> Result<()> {
+        while !app.should_quit {
+            terminal
+                .draw(|frame| render(frame, &mut app))
+                .context("failed to draw TUI frame")?;
+
+            if event::poll(Duration::from_millis(50)).context("failed to poll terminal events")?
+                && let Event::Key(key) = event::read().context("failed to read terminal event")?
+                && key.kind == KeyEventKind::Press
+            {
+                app.handle_key(key);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Pure render function for the `laser-guard` dashboard (testable via `TestBackend`).
+pub fn render(frame: &mut Frame, app: &mut AppState) {
+    let area = frame.area();
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    render_status_bar(frame, app, root[0]);
+
+    let body = root[1];
+    if body.width >= 100 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(body);
+
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(cols[1]);
+
+        render_gcode_pane(frame, app, cols[0]);
+        render_canvas_pane(frame, app, right[0]);
+        render_inspector_pane(frame, app, right[1]);
+    } else {
+        // Responsive narrow / Android Termux portrait stack.
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(45),
+                Constraint::Percentage(35),
+                Constraint::Percentage(20),
+            ])
+            .split(body);
+
+        render_gcode_pane(frame, app, rows[0]);
+        render_canvas_pane(frame, app, rows[1]);
+        render_inspector_pane(frame, app, rows[2]);
+    }
+
+    render_footer(frame, root[2]);
+}
+
+fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
+    let zoom_label = if app.zoom_to_part { "[Part]" } else { "[Bed]" };
+    let tel = &app.report.telemetry;
+
+    let line = Line::from(vec![
+        Span::styled(
+            " laser-guard ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            zoom_label,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("Err:{}", app.report.error_count),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("Warn:{}", app.report.warning_count),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            " | Pierces:{} Est:{:.1}s | {} | {}",
+            tel.pierce_count, tel.estimated_time_sec, app.file_name, app.report.profile_name
+        )),
+    ]);
+
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_gcode_pane(frame: &mut Frame, app: &mut AppState, area: Rect) {
+    let items: Vec<ListItem> = app
+        .report
+        .source_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, raw_line)| {
+            let line_num = idx + 1;
+            let color = match app.highest_severity_at(idx) {
+                Some(Severity::Error) => Color::Red,
+                Some(Severity::Warning) => Color::Yellow,
+                None => Color::Reset,
+            };
+            ListItem::new(Line::from(Span::styled(
+                format!("{line_num:>4} | {raw_line}"),
+                Style::default().fg(color),
+            )))
+        })
+        .collect();
+
+    let title = Line::from(format!(
+        " G-Code (line {}/{}) ",
+        app.selected_line() + 1,
+        app.report.source_lines.len().max(1)
+    ));
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+
+    frame.render_stateful_widget(list, area, &mut app.list_state);
+}
+
+fn render_canvas_pane(frame: &mut Frame, app: &AppState, area: Rect) {
+    let (x_bounds, y_bounds) = app.canvas_bounds(area);
+    let selected_1_indexed = app.selected_line() + 1;
+    let cur_state = app.current_modal_state();
+    let cur_x = cur_state.position.x_mm;
+    let cur_y = cur_state.position.y_mm;
+
+    let span_x = (x_bounds[1] - x_bounds[0]).max(1.0);
+    let span_y = (y_bounds[1] - y_bounds[0]).max(1.0);
+    let cross_x = span_x * 0.025;
+    let cross_y = span_y * 0.025;
+
+    let env = &app.profile.envelope;
+    let bed_w = (env.x_max_mm - env.x_min_mm).max(0.0);
+    let bed_h = (env.y_max_mm - env.y_min_mm).max(0.0);
+
+    let zoom_label = if app.zoom_to_part { "Part" } else { "Bed" };
+    let title = Line::from(format!(" 2D XY Toolpath [{zoom_label} | Braille] "));
+
+    let canvas = Canvas::default()
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .marker(Marker::Braille)
+        .x_bounds(x_bounds)
+        .y_bounds(y_bounds)
+        .paint(|ctx| {
+            // Machine bed envelope rectangle.
+            ctx.draw(&Rectangle {
+                x: env.x_min_mm,
+                y: env.y_min_mm,
+                width: bed_w,
+                height: bed_h,
+                color: Color::DarkGray,
+            });
+
+            // Pre-computed toolpath segments.
+            for seg in &app.report.segments {
+                let color = if seg.line_number == selected_1_indexed {
+                    Color::White
+                } else {
+                    match seg.kind {
+                        SegmentKind::Rapid => Color::Cyan,
+                        SegmentKind::Cut => Color::Green,
+                        SegmentKind::Violation => Color::Red,
+                    }
+                };
+                ctx.draw(&CanvasLine {
+                    x1: seg.x1,
+                    y1: seg.y1,
+                    x2: seg.x2,
+                    y2: seg.y2,
+                    color,
+                });
+            }
+
+            ctx.layer();
+
+            // Crosshair + point at selected line's (X, Y) coordinate.
+            ctx.draw(&CanvasLine {
+                x1: cur_x - cross_x,
+                y1: cur_y,
+                x2: cur_x + cross_x,
+                y2: cur_y,
+                color: Color::Yellow,
+            });
+            ctx.draw(&CanvasLine {
+                x1: cur_x,
+                y1: cur_y - cross_y,
+                x2: cur_x,
+                y2: cur_y + cross_y,
+                color: Color::Yellow,
+            });
+            let head = [(cur_x, cur_y)];
+            ctx.draw(&Points {
+                coords: &head,
+                color: Color::White,
+            });
+        });
+
+    frame.render_widget(canvas, area);
+}
+
+fn render_inspector_pane(frame: &mut Frame, app: &AppState, area: Rect) {
+    let selected_0 = app.selected_line();
+    let selected_1 = selected_0 + 1;
+    let st = app.current_modal_state();
+
+    let units_str = match st.units {
+        Units::Millimeters => "G21 (mm)",
+        Units::Inches => "G20 (in)",
+    };
+    let mode_str = match st.positioning {
+        PositioningMode::Absolute => "G90 (ABS)",
+        PositioningMode::Incremental => "G91 (INC)",
+    };
+    let motion_str = match st.motion {
+        MotionMode::Rapid => "G0",
+        MotionMode::Linear => "G1",
+        MotionMode::ArcCw => "G2",
+        MotionMode::ArcCcw => "G3",
+    };
+    let (laser_str, laser_color) = match st.laser {
+        LaserState::Off => ("OFF (M5)", Color::DarkGray),
+        LaserState::OnConstant => ("ON (M3)", Color::Red),
+        LaserState::OnDynamic => ("ON (M4)", Color::Red),
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(format!(
+                "Units: {units_str} | Mode: {mode_str} | Motion: {motion_str} | Laser: "
+            )),
+            Span::styled(
+                laser_str,
+                Style::default()
+                    .fg(laser_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(format!(
+            "S: {:.1} | F: {:.1} mm/min | X: {:.2}  Y: {:.2}  Z: {:.2} mm  A: {:.1}°",
+            st.power_s,
+            st.feedrate_mm_min,
+            st.position.x_mm,
+            st.position.y_mm,
+            st.position.z_mm,
+            st.position.a_deg
+        )),
+    ];
+
+    let active_violations = app.violations_at(selected_0);
+    if active_violations.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No issues on this line.",
+            Style::default().fg(Color::Green),
+        )));
+    } else {
+        for v in active_violations {
+            let (tag, color) = match v.severity {
+                Severity::Error => ("[ERROR]", Color::Red),
+                Severity::Warning => ("[WARN] ", Color::Yellow),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{tag} "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(v.message.as_str(), Style::default().fg(color)),
+            ]));
+        }
+    }
+
+    let title = Line::from(format!(" Live Modal Inspector (line {selected_1}) "));
+    let inspector = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(inspector, area);
+}
+
+fn render_footer(frame: &mut Frame, area: Rect) {
+    let footer = Paragraph::new(Line::from(
+        " j/k: Scroll | PgUp/PgDn: Page | n/N: Next/Prev Issue | z: Zoom Bed/Part | q: Quit ",
+    ))
+    .style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(footer, area);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use lg_core::audit_gcode;
+    use std::path::PathBuf;
+
+    use lg_core::audit_file;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn sample_profile() -> MachineProfile {
-        MachineProfile::from_toml_str(
-            r#"
-[machine]
-name = "Test 6kW Hybrid"
-machine_type = "Hybrid Fiber Laser"
-power_watts = 6000
-has_rotary = true
+    use super::*;
 
-[envelope]
-x_min_mm = 0.0
-x_max_mm = 1524.0
-y_min_mm = 0.0
-y_max_mm = 3048.0
-z_min_mm = 0.0
-z_max_mm = 200.0
-
-[limits]
-max_feedrate_mm_min = 40000.0
-rapid_feedrate_mm_min = 80000.0
-max_power_s_value = 6000.0
-require_air_assist_code = true
-air_assist_codes = [7, 8]
-require_home_before_cut = false
-"#,
-        )
-        .unwrap()
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
     }
 
-    #[test]
-    fn tui_renders_valid_and_invalid_programs_without_panicking() {
-        let profile = sample_profile();
-        let src = "\
-G21
-G90
-M8
-G0 X100.0 Y100.0
-M3 S8500
-G1 X1600.0 Y500.0 F45000
-G0 X200.0 Y200.0
-M5
-M9
-M30
-";
-        let report = audit_gcode(src, &profile).unwrap();
-        let mut app = TuiApp::new(Path::new("invalid.nc"), src, profile, report);
+    fn load_fixture_app(fixture: &str) -> AppState {
+        let root = workspace_root();
+        let profile =
+            MachineProfile::from_path(&root.join("profiles").join("laser_sys2_6kw_hybrid.toml"))
+                .unwrap();
+        let report = audit_file(&root.join("fixtures").join(fixture), &profile).unwrap();
+        AppState::new(report, profile, fixture.to_string())
+    }
 
-        // Initial selection jumps to first violation line (line 5 -> index 4).
-        assert_eq!(app.selected_line, 4);
-
-        let backend = TestBackend::new(120, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-
-        let rendered: String = terminal
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
             .backend()
             .buffer()
             .content()
             .iter()
             .map(|c| c.symbol())
-            .collect();
-        assert!(rendered.contains("FAIL"));
-        assert!(rendered.contains("invalid.nc"));
-        assert!(rendered.contains("Live Modal Inspector"));
+            .collect()
+    }
 
-        // Verify key navigation & view toggles.
-        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert_eq!(app.selected_line, 5);
-        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-        assert_eq!(app.fit_mode, ViewportFit::MachineBed);
-        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-        assert_eq!(app.marker, Marker::HalfBlock);
-        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-        assert!(!app.show_rapids);
+    #[test]
+    fn renders_valid_fixture_desktop_and_termux_layouts() {
+        let mut app = load_fixture_app("valid_5x10_bracket.nc");
 
-        // Also test narrow Termux-style portrait layout.
-        let narrow_backend = TestBackend::new(60, 40);
-        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
-        narrow_term.draw(|f| app.render(f)).unwrap();
+        let mut desktop = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        desktop.draw(|f| render(f, &mut app)).unwrap();
+        let desktop_text = buffer_text(&desktop);
+        assert!(desktop_text.contains("valid_5x10_bracket.nc"));
+        assert!(desktop_text.contains("No issues on this line."));
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(app.should_quit);
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|f| render(f, &mut app)).unwrap();
+        let narrow_text = buffer_text(&narrow);
+        assert!(narrow_text.contains("valid_5x10_bracket.nc"));
+    }
+
+    #[test]
+    fn jump_next_violation_moves_to_first_error_and_displays_message() {
+        let mut app = load_fixture_app("invalid_oob_and_power.nc");
+        assert_eq!(app.selected_line(), 0);
+
+        app.jump_next_violation();
+        // First flagged line in invalid_oob_and_power.nc is line 7 (0-indexed: 6) -> S8500 over-power.
+        assert_eq!(app.selected_line(), 6);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("S8500.0 exceeds profile maximum"));
+    }
+
+    #[test]
+    fn toggle_zoom_produces_finite_bed_and_part_bounds() {
+        let mut app = load_fixture_app("valid_5x10_bracket.nc");
+        let area = Rect::new(0, 0, 66, 25);
+
+        assert!(!app.zoom_to_part);
+        let (bx, by) = app.canvas_bounds(area);
+        assert!(bx[0].is_finite() && bx[1].is_finite() && bx[1] > bx[0]);
+        assert!(by[0].is_finite() && by[1].is_finite() && by[1] > by[0]);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[Bed]"));
+
+        app.toggle_zoom();
+        assert!(app.zoom_to_part);
+        let (px, py) = app.canvas_bounds(area);
+        assert!(px[0].is_finite() && px[1].is_finite() && px[1] > px[0]);
+        assert!(py[0].is_finite() && py[1].is_finite() && py[1] > py[0]);
+
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[Part]"));
     }
 }

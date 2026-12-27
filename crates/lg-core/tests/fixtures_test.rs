@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use lg_core::{MachineProfile, RuleCode, Severity, audit_file};
+use lg_core::{MachineProfile, RuleCode, SegmentKind, Severity, audit_file};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -81,5 +81,13 @@ fn invalid_fixture_triggers_oob_power_and_rapid_laser_errors() {
             .violations
             .iter()
             .any(|v| { v.severity == Severity::Warning && v.rule == RuleCode::FeedrateExceeded })
+    );
+    assert_eq!(report.line_states.len(), report.source_lines.len());
+    assert!(
+        report
+            .segments
+            .iter()
+            .any(|s| s.kind == SegmentKind::Violation),
+        "expected at least one SegmentKind::Violation in invalid fixture"
     );
 }

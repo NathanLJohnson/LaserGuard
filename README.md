@@ -1,10 +1,10 @@
-# `laser-guard`
+# LaserGuard: Laser & CNC Pre-Flight
 
 Local-first industrial fiber laser & CNC G-code pre-flight auditor, interactive TUI/GUI toolpath inspector, safe GRBL serial streamer, and offline/online shop-floor toolkit built in Rust (`edition = "2024"`).
 
 ## Download & Run (No Compiling Required)
 
-Grab the ready-to-run bundle for your OS from the **[Latest Release](https://github.com/NathanLJohnson/laser-guard/releases/latest)**—unzip and run immediately with zero installation or host clutter (`profiles/`, `fixtures/`, and `logs/` auto-detect beside the binaries in Portable Mode):
+Grab the ready-to-run bundle for your OS from the **[Latest Release](https://github.com/NathanLJohnson/LaserGuard/releases/latest)**—unzip and run immediately with zero installation or host clutter (`profiles/`, `fixtures/`, and `logs/` auto-detect beside the binaries in Portable Mode):
 
 - **Windows 10 / 11 / Pro (`x86_64`):** Download `laser-guard-v1.1.0-windows-x86_64.zip`, extract, and run:
   ```powershell
@@ -35,8 +35,8 @@ Grab the ready-to-run bundle for your OS from the **[Latest Release](https://git
 ## Build From Source
 
 ```bash
-git clone https://github.com/NathanLJohnson/laser-guard.git
-cd laser-guard
+git clone https://github.com/NathanLJohnson/LaserGuard.git
+cd LaserGuard
 
 # Verify all feature combinations
 cargo test --workspace --all-features

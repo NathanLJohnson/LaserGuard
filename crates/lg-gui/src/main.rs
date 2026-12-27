@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         .map(ToString::to_string)
         .unwrap_or_else(|| cli.file.display().to_string());
 
-    let window_title = format!("laser-guard — {file_name}");
+    let window_title = "LaserGuard: Laser & CNC Pre-Flight";
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
@@ -73,7 +73,7 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        &window_title,
+        window_title,
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());

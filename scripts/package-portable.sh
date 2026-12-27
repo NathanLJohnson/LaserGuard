@@ -63,7 +63,7 @@ git bundle create "${BUNDLE_DIR}/laser-guard.bundle" --all
 
 cat <<'EOF' > "${BUNDLE_DIR}/README_PORTABLE.txt"
 ======================================================================
-laser-guard Universal Multi-OS Portable Bundle (v1.1.0-multi-os)
+LaserGuard: Laser & CNC Pre-Flight — Portable Bundle (v1.1.0-multi-os)
 ======================================================================
 Drop-in shop-floor tool for Windows 10/11/Pro, Any x86_64 Linux, and
 Android/Termux. All OS binaries share the exact same profiles/,

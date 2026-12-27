@@ -14,6 +14,7 @@ use crate::viewport::ViewportTransform;
 /// Main `eframe` desktop HMI state for `laser-guard`.
 pub struct LaserGuardApp {
     file_name: String,
+    is_online: bool,
     profile: MachineProfile,
     report: AuditReport,
     selected_line: usize,
@@ -38,7 +39,12 @@ enum FitRequest {
 impl LaserGuardApp {
     /// Construct a new GUI application from an audited report and profile.
     #[must_use]
-    pub fn new(file_name: String, profile: MachineProfile, report: AuditReport) -> Self {
+    pub fn new(
+        file_name: String,
+        is_online: bool,
+        profile: MachineProfile,
+        report: AuditReport,
+    ) -> Self {
         let line_count = report.source_lines.len().max(1);
         let mut line_violations: HashMap<usize, Vec<usize>> = HashMap::new();
         for (idx, violation) in report.violations.iter().enumerate() {
@@ -55,6 +61,7 @@ impl LaserGuardApp {
 
         Self {
             file_name,
+            is_online,
             profile,
             report,
             selected_line: 0,
@@ -229,6 +236,12 @@ impl LaserGuardApp {
                         .strong()
                         .color(Color32::from_rgb(80, 210, 240)),
                 );
+                let (mode_badge, mode_color) = if self.is_online {
+                    ("[ONLINE]", Color32::from_rgb(80, 210, 240))
+                } else {
+                    ("[OFFLINE]", Color32::from_rgb(245, 195, 70))
+                };
+                ui.label(RichText::new(mode_badge).strong().color(mode_color));
                 ui.label(
                     RichText::new(format!("[{badge_text}]"))
                         .strong()

@@ -15,11 +15,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points, Rectangle};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
+use crate::mode::RuntimeMode;
+
 /// Application state for the interactive `ratatui` pre-flight dashboard.
 pub struct AppState {
     pub report: AuditReport,
     pub profile: MachineProfile,
     pub file_name: String,
+    pub runtime_mode: RuntimeMode,
     pub list_state: ListState,
     pub zoom_to_part: bool,
     pub violation_lines: Vec<usize>,
@@ -30,7 +33,12 @@ pub struct AppState {
 impl AppState {
     /// Build a new `AppState` initialized to line 0.
     #[must_use]
-    pub fn new(report: AuditReport, profile: MachineProfile, file_name: String) -> Self {
+    pub fn new(
+        report: AuditReport,
+        profile: MachineProfile,
+        file_name: String,
+        runtime_mode: RuntimeMode,
+    ) -> Self {
         let line_count = report.source_lines.len().max(1);
         let mut line_violations: HashMap<usize, Vec<usize>> = HashMap::new();
         for (idx, violation) in report.violations.iter().enumerate() {
@@ -52,6 +60,7 @@ impl AppState {
             report,
             profile,
             file_name,
+            runtime_mode,
             list_state,
             zoom_to_part: false,
             violation_lines,
@@ -271,8 +280,13 @@ impl AppState {
 }
 
 /// Launch the interactive TUI event loop with guaranteed terminal cleanup on exit or panic.
-pub fn run_tui(report: AuditReport, profile: MachineProfile, file_name: String) -> Result<()> {
-    let mut app = AppState::new(report, profile, file_name);
+pub fn run_tui(
+    report: AuditReport,
+    profile: MachineProfile,
+    file_name: String,
+    runtime_mode: RuntimeMode,
+) -> Result<()> {
+    let mut app = AppState::new(report, profile, file_name, runtime_mode);
     ratatui::run(|terminal| -> Result<()> {
         while !app.should_quit {
             terminal
@@ -341,6 +355,10 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
     let zoom_label = if app.zoom_to_part { "[Part]" } else { "[Bed]" };
     let tel = &app.report.telemetry;
+    let mode_color = match app.runtime_mode {
+        RuntimeMode::Offline => Color::Yellow,
+        RuntimeMode::Online => Color::Cyan,
+    };
 
     let line = Line::from(vec![
         Span::styled(
@@ -352,6 +370,11 @@ fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ),
         Span::raw(" "),
         Span::styled(
+            app.runtime_mode.badge(),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
             zoom_label,
             Style::default()
                 .fg(Color::Green)
@@ -359,19 +382,19 @@ fn render_status_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ),
         Span::raw(" "),
         Span::styled(
-            format!("Err:{}", app.report.error_count),
+            format!("E:{}", app.report.error_count),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
-            format!("Warn:{}", app.report.warning_count),
+            format!("W:{}", app.report.warning_count),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            " | Pierces:{} Est:{:.1}s | {} | {}",
-            tel.pierce_count, tel.estimated_time_sec, app.file_name, app.report.profile_name
+            " | {} | P:{} {:.1}s | {}",
+            app.file_name, tel.pierce_count, tel.estimated_time_sec, app.report.profile_name
         )),
     ]);
 
@@ -601,7 +624,7 @@ mod tests {
             MachineProfile::from_path(&root.join("profiles").join("laser_sys2_6kw_hybrid.toml"))
                 .unwrap();
         let report = audit_file(&root.join("fixtures").join(fixture), &profile).unwrap();
-        AppState::new(report, profile, fixture.to_string())
+        AppState::new(report, profile, fixture.to_string(), RuntimeMode::Offline)
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {

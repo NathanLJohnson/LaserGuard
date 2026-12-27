@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use lg_core::{AuditReport, MachineProfile, Severity, audit_file};
+use lg_core::{AuditReport, MachineProfile, PortablePaths, Severity, audit_file};
 use serialport::{SerialPort, SerialPortType};
 
 /// GRBL real-time feed-hold command byte (`!`).
@@ -286,7 +286,24 @@ pub fn stream_gcode<T: SerialTransport>(
     })
 }
 
+/// RAII guard that locks Offline ↔ Online mode transitions while serial streaming is active.
+struct StreamingLockGuard(Arc<AtomicBool>);
+
+impl StreamingLockGuard {
+    fn acquire(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for StreamingLockGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Entry point for `lg-cli stream`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_stream(
     file: &Path,
     profile_path: &Path,
@@ -294,9 +311,12 @@ pub fn run_stream(
     baud: u32,
     dry_run: bool,
     force: bool,
+    paths: &PortablePaths,
+    streaming_locked: Arc<AtomicBool>,
 ) -> Result<ExitCode> {
-    let profile = MachineProfile::from_path(profile_path)
-        .with_context(|| format!("could not load profile '{}'", profile_path.display()))?;
+    let resolved_profile = paths.resolve_profile_path(profile_path);
+    let profile = MachineProfile::from_path(&resolved_profile)
+        .with_context(|| format!("could not load profile '{}'", resolved_profile.display()))?;
     let report = audit_file(file, &profile)
         .with_context(|| format!("could not audit G-code '{}'", file.display()))?;
 
@@ -318,6 +338,8 @@ pub fn run_stream(
             report.error_count
         );
     }
+
+    let _mode_lock = StreamingLockGuard::acquire(streaming_locked);
 
     let abort = Arc::new(AtomicBool::new(false));
     let abort_signal = Arc::clone(&abort);

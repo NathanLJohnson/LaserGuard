@@ -5,7 +5,10 @@
 //! hardware dependencies.
 
 pub mod auditor;
+pub mod autofix;
+pub mod cutchart;
 pub mod error;
+pub mod portable;
 pub mod profile;
 pub mod state;
 
@@ -13,7 +16,10 @@ pub use auditor::{
     AuditReport, BoundingBox, RuleCode, SegmentKind, Severity, SourceSpan, Telemetry,
     ToolpathSegment, Violation, audit_file, audit_gcode,
 };
+pub use autofix::{FixAction, FixSuggestion, suggest_fixes};
+pub use cutchart::{CutChartEntry, EMBEDDED_CUT_CHART, query_cut_chart};
 pub use error::{LgError, Result};
+pub use portable::PortablePaths;
 pub use profile::{MachineInfo, MachineProfile, RotaryConfig, SafetyLimits, TravelEnvelope};
 pub use state::{
     ArcCenterMode, LaserState, MM_PER_INCH, ModalState, MotionMode, Position, PositioningMode,

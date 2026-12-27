@@ -1,0 +1,26 @@
+[machine]
+name = "Laser System #2 — 6kW Hybrid Sheet + Tube"
+machine_type = "Standalone Hybrid Flatbed Sheet + Side-Rotary Tube Fiber Laser"
+power_watts = 6000
+has_rotary = true
+
+[envelope]
+x_min_mm = 0.0
+x_max_mm = 1524.0
+y_min_mm = 0.0
+y_max_mm = 3048.0
+z_min_mm = 0.0
+z_max_mm = 200.0
+
+[rotary]
+max_tube_length_mm = 3000.0
+chuck_clearance_min_mm = 120.0
+continuous_rotation = true
+
+[limits]
+max_feedrate_mm_min = 40000.0
+rapid_feedrate_mm_min = 80000.0
+max_power_s_value = 6000.0
+require_air_assist_code = true
+air_assist_codes = [7, 8]
+require_home_before_cut = false

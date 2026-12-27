@@ -1,0 +1,17 @@
+; 6kW Hybrid Side-Rotary Tube Notch (safe Y >= 120mm chuck clearance)
+G21
+G90
+G28
+M8
+G0 X0.0 Y250.0 Z20.0 A0.0
+G0 Z2.0
+M3 S3600
+G4 P0.25
+G1 Y350.0 A90.0 F4500
+G1 Y350.0 A180.0
+G1 Y250.0 A270.0
+G1 Y250.0 A360.0
+M5
+G0 Z50.0
+M9
+M30

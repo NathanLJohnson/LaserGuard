@@ -22,6 +22,14 @@ impl Units {
     }
 }
 
+/// Active arc center interpretation (`G91.1` incremental I/J/K vs `G90.1` absolute I/J/K).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArcCenterMode {
+    #[default]
+    Incremental,
+    Absolute,
+}
+
 /// Active coordinate positioning mode (`G90` absolute vs `G91` incremental).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PositioningMode {
@@ -82,6 +90,8 @@ pub struct ModalState {
     pub units_declared: bool,
     pub positioning: PositioningMode,
     pub positioning_declared: bool,
+    #[serde(default)]
+    pub arc_center_mode: ArcCenterMode,
     pub motion: MotionMode,
     pub laser: LaserState,
     pub power_s: f64,
@@ -93,6 +103,15 @@ pub struct ModalState {
 }
 
 impl ModalState {
+    /// Returns `true` only when the laser is enabled (`M3`/`M4`) AND commanded power `S > 0.0`.
+    ///
+    /// This avoids false positives on LaserGRBL/LightBurn dynamic-power travel moves (`M4 S0`)
+    /// while still flagging active-beam rapids (`M3`/`M4` with `S > 0.0`).
+    #[must_use]
+    pub fn is_beam_emitting(&self) -> bool {
+        self.laser.is_on() && self.power_s > 0.0
+    }
+
     /// Compute the next axis position given optional raw axis words in current units.
     /// Linear axes (`X`, `Y`, `Z`) are converted to millimeters via `self.units`.
     /// Rotary axis `A` is always in degrees.

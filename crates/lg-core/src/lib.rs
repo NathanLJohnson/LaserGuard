@@ -16,7 +16,8 @@ pub use auditor::{
 pub use error::{LgError, Result};
 pub use profile::{MachineInfo, MachineProfile, RotaryConfig, SafetyLimits, TravelEnvelope};
 pub use state::{
-    LaserState, MM_PER_INCH, ModalState, MotionMode, Position, PositioningMode, Units,
+    ArcCenterMode, LaserState, MM_PER_INCH, ModalState, MotionMode, Position, PositioningMode,
+    Units,
 };
 
 #[cfg(test)]

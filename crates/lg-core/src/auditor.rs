@@ -1,4 +1,4 @@
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::Path;
 
 use gcode::{Code, Value};
@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{LgError, Result};
 use crate::profile::MachineProfile;
-use crate::state::{LaserState, ModalState, MotionMode, PositioningMode, Units};
+use crate::state::{
+    ArcCenterMode, LaserState, ModalState, MotionMode, Position, PositioningMode, Units,
+};
 
 /// Violation severity level.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +100,8 @@ pub struct Telemetry {
     pub cut_distance_mm: f64,
     pub pierce_count: usize,
     pub estimated_time_sec: f64,
+    #[serde(default)]
+    pub total_dwell_sec: f64,
     pub max_power_seen: f64,
     pub max_feedrate_seen_mm_min: f64,
 }
@@ -154,6 +158,7 @@ struct BlockWords {
     j: Option<f64>,
     k: Option<f64>,
     r: Option<f64>,
+    p: Option<f64>,
     f: Option<f64>,
     s: Option<f64>,
     unresolved_vars: Vec<(char, String, SourceSpan)>,
@@ -174,6 +179,7 @@ impl BlockWords {
                     'J' => self.j = Some(v),
                     'K' => self.k = Some(v),
                     'R' => self.r = Some(v),
+                    'P' => self.p = Some(v),
                     'F' => self.f = Some(v),
                     'S' => self.s = Some(v),
                     _ => {}
@@ -188,6 +194,189 @@ impl BlockWords {
 
     const fn has_motion_axes(&self) -> bool {
         self.x.is_some() || self.y.is_some() || self.z.is_some() || self.a.is_some()
+    }
+
+    const fn has_arc_params(&self) -> bool {
+        self.i.is_some() || self.j.is_some() || self.r.is_some()
+    }
+}
+
+/// Resolved planar XY circular arc geometry shared by bounds checking, distance, and polylines.
+#[derive(Debug, Clone, Copy)]
+struct ArcGeometry {
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+    cw: bool,
+}
+
+impl ArcGeometry {
+    fn resolve(
+        motion: MotionMode,
+        arc_center_mode: ArcCenterMode,
+        prev: Position,
+        next: Position,
+        i_mm: Option<f64>,
+        j_mm: Option<f64>,
+        r_mm: Option<f64>,
+    ) -> Option<Self> {
+        let cw = match motion {
+            MotionMode::ArcCw => true,
+            MotionMode::ArcCcw => false,
+            _ => return None,
+        };
+
+        let chord = (next.x_mm - prev.x_mm).hypot(next.y_mm - prev.y_mm);
+
+        if i_mm.is_some() || j_mm.is_some() {
+            let (cx, cy) = match arc_center_mode {
+                ArcCenterMode::Incremental => (
+                    prev.x_mm + i_mm.unwrap_or(0.0),
+                    prev.y_mm + j_mm.unwrap_or(0.0),
+                ),
+                ArcCenterMode::Absolute => (i_mm.unwrap_or(prev.x_mm), j_mm.unwrap_or(prev.y_mm)),
+            };
+            let radius = (prev.x_mm - cx).hypot(prev.y_mm - cy);
+            if radius <= 1e-6 {
+                return None;
+            }
+            let start_angle = (prev.y_mm - cy).atan2(prev.x_mm - cx);
+            let end_angle = (next.y_mm - cy).atan2(next.x_mm - cx);
+            let sweep = if chord <= 1e-6 {
+                // Full 360-degree circle when start == end with non-zero radius.
+                TAU
+            } else {
+                let raw = if cw {
+                    (start_angle - end_angle).rem_euclid(TAU)
+                } else {
+                    (end_angle - start_angle).rem_euclid(TAU)
+                };
+                if raw <= 1e-9 { TAU } else { raw }
+            };
+            return Some(Self {
+                cx,
+                cy,
+                radius,
+                start_angle,
+                sweep,
+                cw,
+            });
+        }
+
+        if let Some(r_raw) = r_mm {
+            let radius = r_raw.abs();
+            if radius <= 1e-6 || chord <= 1e-6 || chord > 2.0 * radius + 1e-6 {
+                return None;
+            }
+            let half = (chord / 2.0).min(radius);
+            let h = (radius * radius - half * half).max(0.0).sqrt();
+            let dx = next.x_mm - prev.x_mm;
+            let dy = next.y_mm - prev.y_mm;
+            let mx = (prev.x_mm + next.x_mm) / 2.0;
+            let my = (prev.y_mm + next.y_mm) / 2.0;
+            let ux = -dy / chord;
+            let uy = dx / chord;
+            let sign = match (cw, r_raw >= 0.0) {
+                (false, true) | (true, false) => 1.0,
+                (true, true) | (false, false) => -1.0,
+            };
+            let cx = mx + sign * h * ux;
+            let cy = my + sign * h * uy;
+            let start_angle = (prev.y_mm - cy).atan2(prev.x_mm - cx);
+            let end_angle = (next.y_mm - cy).atan2(next.x_mm - cx);
+            let raw = if cw {
+                (start_angle - end_angle).rem_euclid(TAU)
+            } else {
+                (end_angle - start_angle).rem_euclid(TAU)
+            };
+            let sweep = if raw <= 1e-9 { TAU } else { raw };
+            return Some(Self {
+                cx,
+                cy,
+                radius,
+                start_angle,
+                sweep,
+                cw,
+            });
+        }
+
+        None
+    }
+
+    /// Return all cardinal extremum points (`0°`, `90°`, `180°`, `270°`) traversed by this arc.
+    /// Full 360° circles always yield all 4 cardinal points.
+    fn cardinal_extrema(&self) -> Vec<(f64, f64)> {
+        const CARDINALS: [f64; 4] = [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2];
+        let full_circle = self.sweep >= TAU - 1e-9;
+        let mut pts = Vec::with_capacity(4);
+
+        for theta in CARDINALS {
+            let inside = if full_circle {
+                true
+            } else {
+                let delta = if self.cw {
+                    (self.start_angle - theta).rem_euclid(TAU)
+                } else {
+                    (theta - self.start_angle).rem_euclid(TAU)
+                };
+                delta > 1e-9 && delta < self.sweep - 1e-9
+            };
+            if inside {
+                pts.push((
+                    self.cx + self.radius * theta.cos(),
+                    self.cy + self.radius * theta.sin(),
+                ));
+            }
+        }
+
+        pts
+    }
+
+    /// Exact helical/planar arc length in millimeters.
+    fn length_3d(&self, dz_mm: f64) -> f64 {
+        (self.radius * self.sweep).hypot(dz_mm)
+    }
+
+    /// Discretize the arc into smooth polyline segments for 2D canvas/GUI rendering.
+    fn push_segments(
+        &self,
+        out: &mut Vec<ToolpathSegment>,
+        line_number: usize,
+        prev: Position,
+        next: Position,
+        kind: SegmentKind,
+    ) {
+        let steps = ((self.sweep.to_degrees() / 10.0).ceil() as usize).clamp(8, 36);
+        let mut sx = prev.x_mm;
+        let mut sy = prev.y_mm;
+        for step in 1..=steps {
+            let frac = step as f64 / steps as f64;
+            let angle = if self.cw {
+                self.start_angle - self.sweep * frac
+            } else {
+                self.start_angle + self.sweep * frac
+            };
+            let (ex, ey) = if step == steps {
+                (next.x_mm, next.y_mm)
+            } else {
+                (
+                    self.cx + self.radius * angle.cos(),
+                    self.cy + self.radius * angle.sin(),
+                )
+            };
+            out.push(ToolpathSegment {
+                line_number,
+                x1: sx,
+                y1: sy,
+                x2: ex,
+                y2: ey,
+                kind,
+            });
+            sx = ex;
+            sy = ey;
+        }
     }
 }
 
@@ -226,6 +415,7 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
     let mut cut_distance_mm = 0.0_f64;
     let mut pierce_count = 0_usize;
     let mut estimated_time_sec = 0.0_f64;
+    let mut total_dwell_sec = 0.0_f64;
     let mut max_power_seen = 0.0_f64;
     let mut max_feedrate_seen_mm_min = 0.0_f64;
     let mut saw_program_end = false;
@@ -244,15 +434,13 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             .unwrap_or_default();
 
         let mut words = BlockWords::default();
-        let mut g_codes: Vec<u32> = Vec::new();
+        let mut g_codes: Vec<(u32, Option<u32>)> = Vec::new();
         let mut m_codes: Vec<u32> = Vec::new();
 
         for code in &block.codes {
             match code {
                 Code::General(g) => {
-                    if g.number.minor().is_none() {
-                        g_codes.push(g.number.major());
-                    }
+                    g_codes.push((g.number.major(), g.number.minor().map(u32::from)));
                     for arg in &g.args {
                         words.record(
                             arg.letter,
@@ -319,39 +507,56 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             });
         }
 
-        // 1. Units (G20/G21) and Positioning (G90/G91) apply before coordinates on the same block.
+        // 1. Units (G20/G21), Positioning (G90/G91), Arc Center Mode (G90.1/G91.1),
+        //    Dwell (G4), Homing (G28/G30), Machine Coords (G53), and Motion Mode (G0-G3).
         let mut is_homing_block = false;
-        for &g in &g_codes {
-            match g {
-                20 => {
+        let mut is_dwell_block = false;
+        let mut is_machine_coords_block = false;
+        for &(major, minor) in &g_codes {
+            match (major, minor) {
+                (20, None) => {
                     state.units = Units::Inches;
                     state.units_declared = true;
                 }
-                21 => {
+                (21, None) => {
                     state.units = Units::Millimeters;
                     state.units_declared = true;
                 }
-                90 => {
+                (90, None) => {
                     state.positioning = PositioningMode::Absolute;
                     state.positioning_declared = true;
                 }
-                91 => {
+                (91, None) => {
                     state.positioning = PositioningMode::Incremental;
                     state.positioning_declared = true;
                 }
-                28 | 30 => {
+                (90, Some(1)) => {
+                    state.arc_center_mode = ArcCenterMode::Absolute;
+                }
+                (91, Some(1)) => {
+                    state.arc_center_mode = ArcCenterMode::Incremental;
+                }
+                (4, None) => {
+                    is_dwell_block = true;
+                }
+                (28, None) | (30, None) => {
                     state.is_homed = true;
                     is_homing_block = true;
                 }
-                0 => state.motion = MotionMode::Rapid,
-                1 => state.motion = MotionMode::Linear,
-                2 => state.motion = MotionMode::ArcCw,
-                3 => state.motion = MotionMode::ArcCcw,
+                (53, None) => {
+                    is_machine_coords_block = true;
+                }
+                (0, None) => state.motion = MotionMode::Rapid,
+                (1, None) => state.motion = MotionMode::Linear,
+                (2, None) => state.motion = MotionMode::ArcCw,
+                (3, None) => state.motion = MotionMode::ArcCcw,
                 _ => {}
             }
         }
 
         // 2. Feedrate (F) and Power (S) words apply before motion and interlock checks.
+        let was_emitting = state.is_beam_emitting();
+
         if let Some(raw_f) = words.f {
             let f_mm_min = state.units.to_mm(raw_f);
             state.feedrate_mm_min = f_mm_min;
@@ -394,46 +599,32 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
         }
 
         // 3. M-codes: air assist, laser on/off, program end.
-        let mut laser_turned_on_this_block = false;
         for &m in &m_codes {
             if profile.limits.air_assist_codes.contains(&m) {
                 state.air_assist_on = true;
             }
             match m {
                 9 => state.air_assist_on = false,
-                3 => {
-                    if !state.laser.is_on() {
-                        pierce_count += 1;
-                        laser_turned_on_this_block = true;
-                    }
-                    state.laser = LaserState::OnConstant;
-                }
-                4 => {
-                    if !state.laser.is_on() {
-                        pierce_count += 1;
-                        laser_turned_on_this_block = true;
-                    }
-                    state.laser = LaserState::OnDynamic;
-                }
-                5 => {
-                    state.laser = LaserState::Off;
-                }
-                2 | 30 => {
-                    saw_program_end = true;
-                }
+                3 => state.laser = LaserState::OnConstant,
+                4 => state.laser = LaserState::OnDynamic,
+                5 => state.laser = LaserState::Off,
+                2 | 30 => saw_program_end = true,
                 _ => {}
             }
         }
 
-        // Check safety interlocks immediately when laser turns on.
-        if laser_turned_on_this_block {
+        // Active beam emission transition: (M3 or M4) AND S > 0.0.
+        let is_emitting = state.is_beam_emitting();
+        if !was_emitting && is_emitting {
+            pierce_count += 1;
             if profile.limits.require_home_before_cut && !state.is_homed {
                 violations.push(Violation {
                     line: line_num,
                     span: block_span,
                     severity: Severity::Error,
                     rule: RuleCode::MissingHomeBeforeCut,
-                    message: "Laser enabled (M3/M4) before machine homing (G28/G30)".to_string(),
+                    message: "Laser enabled (M3/M4 with S>0) before machine homing (G28/G30)"
+                        .to_string(),
                     block_text: block_text.clone(),
                 });
             }
@@ -444,7 +635,7 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                     severity: Severity::Error,
                     rule: RuleCode::MissingAirAssist,
                     message: format!(
-                        "Laser enabled (M3/M4) without active air assist (expected one of M{:?})",
+                        "Laser enabled (M3/M4 with S>0) without active air assist (expected one of M{:?})",
                         profile.limits.air_assist_codes
                     ),
                     block_text: block_text.clone(),
@@ -452,22 +643,118 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             }
         }
 
-        // 4. Motion & coordinate envelope validation.
-        if is_homing_block && !words.has_motion_axes() {
+        // 4a. G4 Pierce Dwell (P in seconds or millis per profile.dwell_in_millis; X in seconds).
+        if is_dwell_block {
+            let dwell_sec = if let Some(p_val) = words.p {
+                if profile.dwell_in_millis {
+                    (p_val / 1000.0).max(0.0)
+                } else {
+                    p_val.max(0.0)
+                }
+            } else if let Some(x_val) = words.x {
+                x_val.max(0.0)
+            } else {
+                0.0
+            };
+            total_dwell_sec += dwell_sec;
+            estimated_time_sec += dwell_sec;
+            if let Some(slot) = line_states.get_mut(line_idx) {
+                *slot = Some(state.clone());
+            }
+            continue;
+        }
+
+        // 4b. G28/G30 Safe Homing Retract (handles bare `G28` as well as `G28 G91 Z0`).
+        if is_homing_block {
+            if state.is_beam_emitting() {
+                violations.push(Violation {
+                    line: line_num,
+                    span: block_span,
+                    severity: Severity::Error,
+                    rule: RuleCode::LaserOnDuringRapid,
+                    message:
+                        "Laser is actively firing (M3/M4 with S>0) during homing retract (G28/G30)"
+                            .to_string(),
+                    block_text: block_text.clone(),
+                });
+            }
+
             let prev = state.position;
-            state.position.x_mm = profile.envelope.x_min_mm;
-            state.position.y_mm = profile.envelope.y_min_mm;
-            state.position.z_mm = profile.envelope.z_min_mm;
+            let intermediate = state.resolve_target(words.x, words.y, words.z, words.a);
+
+            // Validate intermediate waypoint only for axes explicitly commanded on this block.
+            if words.x.is_some() {
+                check_axis_bounds(
+                    "X",
+                    intermediate.x_mm,
+                    profile.envelope.x_min_mm,
+                    profile.envelope.x_max_mm,
+                    line_num,
+                    block_span,
+                    &block_text,
+                    &mut violations,
+                );
+            }
+            if words.y.is_some() {
+                check_axis_bounds(
+                    "Y",
+                    intermediate.y_mm,
+                    profile.envelope.y_min_mm,
+                    profile.envelope.y_max_mm,
+                    line_num,
+                    block_span,
+                    &block_text,
+                    &mut violations,
+                );
+            }
+            if words.z.is_some() {
+                check_axis_bounds(
+                    "Z",
+                    intermediate.z_mm,
+                    profile.envelope.z_min_mm,
+                    profile.envelope.z_max_mm,
+                    line_num,
+                    block_span,
+                    &block_text,
+                    &mut violations,
+                );
+            }
+
+            // Retract specified axes (or all X/Y/Z if bare G28) to machine home.
+            let mut homed_pos = prev;
+            if !words.has_motion_axes() {
+                homed_pos.x_mm = profile.envelope.x_min_mm;
+                homed_pos.y_mm = profile.envelope.y_min_mm;
+                homed_pos.z_mm = profile.envelope.z_min_mm;
+            } else {
+                if words.x.is_some() {
+                    homed_pos.x_mm = profile.envelope.x_min_mm;
+                }
+                if words.y.is_some() {
+                    homed_pos.y_mm = profile.envelope.y_min_mm;
+                }
+                if words.z.is_some() {
+                    homed_pos.z_mm = profile.envelope.z_min_mm;
+                }
+            }
+
+            let dist = ((homed_pos.x_mm - prev.x_mm).powi(2)
+                + (homed_pos.y_mm - prev.y_mm).powi(2)
+                + (homed_pos.z_mm - prev.z_mm).powi(2))
+            .sqrt();
+            rapid_distance_mm += dist;
+            estimated_time_sec += (dist / profile.limits.rapid_feedrate_mm_min) * 60.0;
+
             let has_error = violations[violations_before_block..]
                 .iter()
                 .any(|v| v.severity == Severity::Error);
-            if (prev.x_mm, prev.y_mm) != (state.position.x_mm, state.position.y_mm) {
+            if (prev.x_mm, prev.y_mm) != (homed_pos.x_mm, homed_pos.y_mm) {
                 segments.push(ToolpathSegment {
                     line_number: line_num,
                     x1: prev.x_mm,
                     y1: prev.y_mm,
-                    x2: state.position.x_mm,
-                    y2: state.position.y_mm,
+                    x2: homed_pos.x_mm,
+                    y2: homed_pos.y_mm,
                     kind: if has_error {
                         SegmentKind::Violation
                     } else {
@@ -475,13 +762,19 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                     },
                 });
             }
+
+            state.position = homed_pos;
             if let Some(slot) = line_states.get_mut(line_idx) {
                 *slot = Some(state.clone());
             }
             continue;
         }
 
-        if words.has_motion_axes() {
+        // 4c. Standard motion (G0, G1, G2, G3, including full-circle arcs where X/Y may be omitted).
+        let is_arc_motion = matches!(state.motion, MotionMode::ArcCw | MotionMode::ArcCcw);
+        let has_motion = words.has_motion_axes() || (is_arc_motion && words.has_arc_params());
+
+        if has_motion {
             if words.a.is_some() {
                 if !profile.machine.has_rotary {
                     violations.push(Violation {
@@ -501,9 +794,33 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             }
 
             let prev = state.position;
-            let next = state.resolve_target(words.x, words.y, words.z, words.a);
+            let next = if is_machine_coords_block {
+                // G53 applies absolute machine coordinates for this single block only.
+                Position {
+                    x_mm: words.x.map_or(prev.x_mm, |v| state.units.to_mm(v)),
+                    y_mm: words.y.map_or(prev.y_mm, |v| state.units.to_mm(v)),
+                    z_mm: words.z.map_or(prev.z_mm, |v| state.units.to_mm(v)),
+                    a_deg: words.a.unwrap_or(prev.a_deg),
+                }
+            } else {
+                state.resolve_target(words.x, words.y, words.z, words.a)
+            };
 
-            // Rule 1: Hard Travel Envelope Violations
+            let i_mm = words.i.map(|v| state.units.to_mm(v));
+            let j_mm = words.j.map(|v| state.units.to_mm(v));
+            let r_mm = words.r.map(|v| state.units.to_mm(v));
+
+            let arc = ArcGeometry::resolve(
+                state.motion,
+                state.arc_center_mode,
+                prev,
+                next,
+                i_mm,
+                j_mm,
+                r_mm,
+            );
+
+            // Rule 1: Hard Travel Envelope Violations on endpoints
             check_axis_bounds(
                 "X",
                 next.x_mm,
@@ -534,6 +851,37 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                 &block_text,
                 &mut violations,
             );
+
+            // Rule 1b: Exact Swept Arc Cardinal Extrema Bounds Check (0°, 90°, 180°, 270°)
+            let arc_extrema = arc.map(|a| a.cardinal_extrema()).unwrap_or_default();
+            for &(ex, ey) in &arc_extrema {
+                if ex < profile.envelope.x_min_mm || ex > profile.envelope.x_max_mm {
+                    violations.push(Violation {
+                        line: line_num,
+                        span: block_span,
+                        severity: Severity::Error,
+                        rule: RuleCode::TravelEnvelopeViolation,
+                        message: format!(
+                            "Arc sweep reaches X={ex:.2} mm outside travel envelope [{:.2}, {:.2}] mm",
+                            profile.envelope.x_min_mm, profile.envelope.x_max_mm
+                        ),
+                        block_text: block_text.clone(),
+                    });
+                }
+                if ey < profile.envelope.y_min_mm || ey > profile.envelope.y_max_mm {
+                    violations.push(Violation {
+                        line: line_num,
+                        span: block_span,
+                        severity: Severity::Error,
+                        rule: RuleCode::TravelEnvelopeViolation,
+                        message: format!(
+                            "Arc sweep reaches Y={ey:.2} mm outside travel envelope [{:.2}, {:.2}] mm",
+                            profile.envelope.y_min_mm, profile.envelope.y_max_mm
+                        ),
+                        block_text: block_text.clone(),
+                    });
+                }
+            }
 
             // Rotary chuck-clearance & A-axis limits when rotary is enabled and active
             if profile.machine.has_rotary
@@ -602,15 +950,15 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                 }
             }
 
-            // Rule 2: Laser Interlock Violations on motion
-            if state.laser.is_on() {
-                if state.motion == MotionMode::Rapid {
+            // Rule 2: Active Beam Emission Interlocks on motion ((M3 or M4) AND S > 0.0)
+            if state.is_beam_emitting() {
+                if state.motion == MotionMode::Rapid || is_machine_coords_block {
                     violations.push(Violation {
                         line: line_num,
                         span: block_span,
                         severity: Severity::Error,
                         rule: RuleCode::LaserOnDuringRapid,
-                        message: "Laser is ON (M3/M4) during a rapid positioning move (G0)"
+                        message: "Laser is actively firing (M3/M4 with S>0) during a rapid positioning move (G0)"
                             .to_string(),
                         block_text: block_text.clone(),
                     });
@@ -620,31 +968,32 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                         span: block_span,
                         severity: Severity::Error,
                         rule: RuleCode::LaserOnWithoutFeedrate,
-                        message: "Cutting move with laser ON without a positive feedrate (F <= 0)"
+                        message: "Cutting move with active laser (S>0) without a positive feedrate (F <= 0)"
                             .to_string(),
                         block_text: block_text.clone(),
                     });
                 }
             }
 
-            // Rule 5: Telemetry (bounding box, distance, cycle time)
-            match &mut bounding_box {
-                Some(bb) => bb.include(next.x_mm, next.y_mm, next.z_mm),
-                None => {
-                    let mut bb = BoundingBox::from_point(prev.x_mm, prev.y_mm, prev.z_mm);
-                    bb.include(next.x_mm, next.y_mm, next.z_mm);
-                    bounding_box = Some(bb);
-                }
+            // Rule 5: Telemetry (bounding box including arc extrema, distance, cycle time)
+            let bb = bounding_box
+                .get_or_insert_with(|| BoundingBox::from_point(prev.x_mm, prev.y_mm, prev.z_mm));
+            bb.include(next.x_mm, next.y_mm, next.z_mm);
+            for &(ex, ey) in &arc_extrema {
+                bb.include(ex, ey, next.z_mm);
             }
 
-            let i_mm = words.i.map(|v| state.units.to_mm(v));
-            let j_mm = words.j.map(|v| state.units.to_mm(v));
-            let k_mm = words.k.map(|v| state.units.to_mm(v));
-            let r_mm = words.r.map(|v| state.units.to_mm(v));
+            let dz = next.z_mm - prev.z_mm;
+            let dist = if let Some(arc_geom) = arc {
+                arc_geom.length_3d(dz)
+            } else {
+                let dx = next.x_mm - prev.x_mm;
+                let dy = next.y_mm - prev.y_mm;
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            };
 
-            let dist = compute_segment_distance(state.motion, prev, next, i_mm, j_mm, k_mm, r_mm);
-
-            if state.motion == MotionMode::Rapid {
+            let effective_rapid = state.motion == MotionMode::Rapid || is_machine_coords_block;
+            if effective_rapid {
                 rapid_distance_mm += dist;
                 estimated_time_sec += (dist / profile.limits.rapid_feedrate_mm_min) * 60.0;
             } else {
@@ -659,22 +1008,24 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
                 .any(|v| v.severity == Severity::Error);
             let segment_kind = if block_has_error {
                 SegmentKind::Violation
-            } else if state.motion == MotionMode::Rapid {
+            } else if effective_rapid || !state.is_beam_emitting() {
                 SegmentKind::Rapid
             } else {
                 SegmentKind::Cut
             };
-            push_toolpath_segments(
-                &mut segments,
-                line_num,
-                state.motion,
-                prev,
-                next,
-                i_mm,
-                j_mm,
-                r_mm,
-                segment_kind,
-            );
+
+            if let Some(arc_geom) = arc {
+                arc_geom.push_segments(&mut segments, line_num, prev, next, segment_kind);
+            } else if (prev.x_mm, prev.y_mm) != (next.x_mm, next.y_mm) {
+                segments.push(ToolpathSegment {
+                    line_number: line_num,
+                    x1: prev.x_mm,
+                    y1: prev.y_mm,
+                    x2: next.x_mm,
+                    y2: next.y_mm,
+                    kind: segment_kind,
+                });
+            }
 
             state.position = next;
         }
@@ -765,6 +1116,7 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
             cut_distance_mm,
             pierce_count,
             estimated_time_sec,
+            total_dwell_sec,
             max_power_seen,
             max_feedrate_seen_mm_min,
         },
@@ -773,139 +1125,6 @@ pub fn audit_gcode(source: &str, profile: &MachineProfile) -> Result<AuditReport
         line_states: filled_states,
         segments,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_toolpath_segments(
-    out: &mut Vec<ToolpathSegment>,
-    line_number: usize,
-    motion: MotionMode,
-    prev: crate::state::Position,
-    next: crate::state::Position,
-    i_mm: Option<f64>,
-    j_mm: Option<f64>,
-    r_mm: Option<f64>,
-    kind: SegmentKind,
-) {
-    if matches!(motion, MotionMode::ArcCw | MotionMode::ArcCcw)
-        && (i_mm.is_some() || j_mm.is_some())
-    {
-        let i = i_mm.unwrap_or(0.0);
-        let j = j_mm.unwrap_or(0.0);
-        let radius = i.hypot(j);
-        if radius > 1e-6 {
-            let cx = prev.x_mm + i;
-            let cy = prev.y_mm + j;
-            let start_angle = (prev.y_mm - cy).atan2(prev.x_mm - cx);
-            let end_angle = (next.y_mm - cy).atan2(next.x_mm - cx);
-            let mut sweep = match motion {
-                MotionMode::ArcCw => start_angle - end_angle,
-                MotionMode::ArcCcw => end_angle - start_angle,
-                _ => 0.0,
-            };
-            if sweep <= 1e-9 {
-                sweep += TAU;
-            }
-            let steps = ((sweep.to_degrees() / 10.0).ceil() as usize).clamp(8, 36);
-            let mut sx = prev.x_mm;
-            let mut sy = prev.y_mm;
-            for step in 1..=steps {
-                let frac = step as f64 / steps as f64;
-                let angle = match motion {
-                    MotionMode::ArcCw => start_angle - sweep * frac,
-                    MotionMode::ArcCcw => start_angle + sweep * frac,
-                    _ => start_angle,
-                };
-                let (ex, ey) = if step == steps {
-                    (next.x_mm, next.y_mm)
-                } else {
-                    (cx + radius * angle.cos(), cy + radius * angle.sin())
-                };
-                out.push(ToolpathSegment {
-                    line_number,
-                    x1: sx,
-                    y1: sy,
-                    x2: ex,
-                    y2: ey,
-                    kind,
-                });
-                sx = ex;
-                sy = ey;
-            }
-            return;
-        }
-    }
-
-    if matches!(motion, MotionMode::ArcCw | MotionMode::ArcCcw)
-        && let Some(r_raw) = r_mm
-    {
-        let radius = r_raw.abs();
-        let dx = next.x_mm - prev.x_mm;
-        let dy = next.y_mm - prev.y_mm;
-        let chord = dx.hypot(dy);
-        if radius > 1e-6 && chord > 1e-6 && chord <= 2.0 * radius {
-            let half = chord / 2.0;
-            let h = (radius * radius - half * half).max(0.0).sqrt();
-            let mx = (prev.x_mm + next.x_mm) / 2.0;
-            let my = (prev.y_mm + next.y_mm) / 2.0;
-            let ux = -dy / chord;
-            let uy = dx / chord;
-            let sign = match (motion, r_raw >= 0.0) {
-                (MotionMode::ArcCcw, true) | (MotionMode::ArcCw, false) => 1.0,
-                _ => -1.0,
-            };
-            let cx = mx + sign * h * ux;
-            let cy = my + sign * h * uy;
-            let start_angle = (prev.y_mm - cy).atan2(prev.x_mm - cx);
-            let end_angle = (next.y_mm - cy).atan2(next.x_mm - cx);
-            let mut sweep = match motion {
-                MotionMode::ArcCw => start_angle - end_angle,
-                MotionMode::ArcCcw => end_angle - start_angle,
-                _ => 0.0,
-            };
-            if sweep <= 1e-9 {
-                sweep += TAU;
-            }
-            let steps = ((sweep.to_degrees() / 10.0).ceil() as usize).clamp(8, 36);
-            let mut sx = prev.x_mm;
-            let mut sy = prev.y_mm;
-            for step in 1..=steps {
-                let frac = step as f64 / steps as f64;
-                let angle = match motion {
-                    MotionMode::ArcCw => start_angle - sweep * frac,
-                    MotionMode::ArcCcw => start_angle + sweep * frac,
-                    _ => start_angle,
-                };
-                let (ex, ey) = if step == steps {
-                    (next.x_mm, next.y_mm)
-                } else {
-                    (cx + radius * angle.cos(), cy + radius * angle.sin())
-                };
-                out.push(ToolpathSegment {
-                    line_number,
-                    x1: sx,
-                    y1: sy,
-                    x2: ex,
-                    y2: ey,
-                    kind,
-                });
-                sx = ex;
-                sy = ey;
-            }
-            return;
-        }
-    }
-
-    if (prev.x_mm, prev.y_mm) != (next.x_mm, next.y_mm) {
-        out.push(ToolpathSegment {
-            line_number,
-            x1: prev.x_mm,
-            y1: prev.y_mm,
-            x2: next.x_mm,
-            y2: next.y_mm,
-            kind,
-        });
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -931,62 +1150,4 @@ fn check_axis_bounds(
             block_text: block_text.to_string(),
         });
     }
-}
-
-fn compute_segment_distance(
-    motion: MotionMode,
-    prev: crate::state::Position,
-    next: crate::state::Position,
-    i_mm: Option<f64>,
-    j_mm: Option<f64>,
-    _k_mm: Option<f64>,
-    r_mm: Option<f64>,
-) -> f64 {
-    let dx = next.x_mm - prev.x_mm;
-    let dy = next.y_mm - prev.y_mm;
-    let dz = next.z_mm - prev.z_mm;
-    let linear_dist = (dx * dx + dy * dy + dz * dz).sqrt();
-
-    if !matches!(motion, MotionMode::ArcCw | MotionMode::ArcCcw) {
-        return linear_dist;
-    }
-
-    if i_mm.is_some() || j_mm.is_some() {
-        let i = i_mm.unwrap_or(0.0);
-        let j = j_mm.unwrap_or(0.0);
-        let radius = (i * i + j * j).sqrt();
-        if radius > 1e-6 {
-            let cx = prev.x_mm + i;
-            let cy = prev.y_mm + j;
-            let start_angle = (prev.y_mm - cy).atan2(prev.x_mm - cx);
-            let end_angle = (next.y_mm - cy).atan2(next.x_mm - cx);
-            let mut sweep = match motion {
-                MotionMode::ArcCw => start_angle - end_angle,
-                MotionMode::ArcCcw => end_angle - start_angle,
-                _ => 0.0,
-            };
-            if sweep <= 1e-9 {
-                sweep += TAU;
-            }
-            let arc_xy = radius * sweep;
-            return (arc_xy * arc_xy + dz * dz).sqrt();
-        }
-    }
-
-    if let Some(r_raw) = r_mm {
-        let radius = r_raw.abs();
-        let chord_xy = (dx * dx + dy * dy).sqrt();
-        if radius > 1e-6 && chord_xy <= 2.0 * radius {
-            let half_angle = (chord_xy / (2.0 * radius)).clamp(-1.0, 1.0).asin();
-            let sweep = if r_raw >= 0.0 {
-                2.0 * half_angle
-            } else {
-                TAU - 2.0 * half_angle
-            };
-            let arc_xy = radius * sweep;
-            return (arc_xy * arc_xy + dz * dz).sqrt();
-        }
-    }
-
-    linear_dist
 }

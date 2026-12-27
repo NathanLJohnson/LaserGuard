@@ -12,6 +12,9 @@ pub struct MachineProfile {
     #[serde(default)]
     pub rotary: Option<RotaryConfig>,
     pub limits: SafetyLimits,
+    /// When `true`, `G4 P<val>` dwell parameters are interpreted as milliseconds instead of seconds.
+    #[serde(default)]
+    pub dwell_in_millis: bool,
 }
 
 /// Identifying metadata and capabilities of a laser/CNC machine.

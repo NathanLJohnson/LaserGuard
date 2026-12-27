@@ -1,3 +1,7 @@
+#[cfg(feature = "ai")]
+mod ai;
+#[cfg(feature = "serial")]
+mod serial;
 mod tui;
 
 use std::path::PathBuf;
@@ -46,6 +50,60 @@ enum Commands {
         /// Path to the TOML machine profile
         #[arg(short, long)]
         profile: PathBuf,
+    },
+
+    /// List available serial ports (COM / /dev/tty*)
+    #[cfg(feature = "serial")]
+    Ports,
+
+    /// Stream pre-flight-verified G-code over serial with line handshaking and E-stop
+    #[cfg(feature = "serial")]
+    Stream {
+        /// Path to the G-code file (.nc, .gcode, .tap)
+        file: PathBuf,
+
+        /// Path to the TOML machine profile
+        #[arg(short, long)]
+        profile: PathBuf,
+
+        /// Serial port name (e.g. COM3, /dev/ttyUSB0, or MOCK with --dry-run)
+        #[arg(long)]
+        port: String,
+
+        /// Serial baud rate
+        #[arg(long, default_value_t = 115_200)]
+        baud: u32,
+
+        /// Simulate streaming without opening a physical serial port
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Bypass the pre-flight safety gate even if audit errors exist
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Ask a local Ollama model to diagnose audit violations and suggest G-code fixes
+    #[cfg(feature = "ai")]
+    Ask {
+        /// Path to the G-code file (.nc, .gcode, .tap)
+        file: PathBuf,
+
+        /// Path to the TOML machine profile
+        #[arg(short, long)]
+        profile: PathBuf,
+
+        /// Local Ollama model tag
+        #[arg(long, default_value = "qwen2.5-coder:7b")]
+        model: String,
+
+        /// Ollama server URL (defaults to OLLAMA_HOST or http://localhost:11434)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Optional specific question about the job or violations
+        #[arg(long)]
+        question: Option<String>,
     },
 }
 
@@ -101,6 +159,37 @@ fn run() -> Result<ExitCode> {
                 .unwrap_or_else(|| file.display().to_string());
 
             tui::run_tui(report, machine_profile, file_name)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "serial")]
+        Commands::Ports => {
+            serial::list_ports()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "serial")]
+        Commands::Stream {
+            file,
+            profile,
+            port,
+            baud,
+            dry_run,
+            force,
+        } => serial::run_stream(&file, &profile, &port, baud, dry_run, force),
+        #[cfg(feature = "ai")]
+        Commands::Ask {
+            file,
+            profile,
+            model,
+            host,
+            question,
+        } => {
+            ai::run_ask(
+                &file,
+                &profile,
+                &model,
+                host.as_deref(),
+                question.as_deref(),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
     }

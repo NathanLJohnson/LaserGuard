@@ -266,6 +266,7 @@ All verification below was performed directly against the published **`v1.1.0-mu
 
 | OS / Platform | Test Method | `lg-cli` (CLI + 2D TUI) | `lg-gui` (Native 2D GUI) | Notes |
 | :--- | :--- | :---: | :---: | :--- |
+| **Windows 11 Pro 26H2 (`x86_64`, Build 26300.10253)** | Native Windows host (README Option A end-to-end) | **PASS** | **PASS** | Exact SHA-256 match on ZIP + both `.exe`s, `Unblock-File`, `Portable Mode: ACTIVE`, all 4 valid fixtures (exit `0`) + invalid fixture (exit `1`), `cutchart`, `fix`, `logs\pending_sync\` persistence, and native Win32 `lg-gui.exe` window launch & graceful close with zero stderr. |
 | **Omarchy Linux (`x86_64`, glibc 2.44)** | Native host test + non-root `tar` & `unzip` | **PASS** | **PASS** | Full release archive, USB deploy, PTY E-stop, 100k-block stress suite, and `lg-gui` verified. |
 | **Arch Linux (`x86_64`, glibc 2.44)** | Virtual container (`podman`, `archlinux:latest`) | **PASS** | **PASS** (`--help`) | Both `.tar.gz` and multi-OS `.zip` (`bsdtar`) tested; Portable Mode & audits passed. |
 | **Fedora Linux 45 (`x86_64`, glibc 2.44)** | Virtual container (`podman`, `fedora:latest`) | **PASS** | **PASS** (`--help`) | Portable Mode, `check` (exit 0 & 1), `cutchart`, `fix`, and `lg-gui --help` passed. |
@@ -276,13 +277,13 @@ All verification below was performed directly against the published **`v1.1.0-mu
 | **Red Hat Enterprise Linux 9.9 (`x86_64`, glibc 2.34)** | Virtual container (`podman`, `ubi9/ubi`) | **PASS** | **Needs source build** | Static `lg-cli` + 2D TUI pass 100%. Pre-built `lg-gui` needs `GLIBC_2.35/2.43+`. |
 | **Alpine Linux v3.25 (`x86_64`, musl libc)** | Virtual container (`podman`, `alpine:latest`) | **PASS** | **Not supported (musl)** | Confirms `lg-cli` runs with zero `glibc` installed. |
 
-*Every tested Linux container verified: `SHA256SUMS.txt` match, archive extraction, `./lg-cli status --force-offline` (`Portable Mode: ACTIVE`), valid fixture audit (exit `0`), invalid fixture audit (exit `1`), offline `cutchart` lookup, and deterministic `fix` output. During non-root Linux `unzip` verification, a `0600` directory permission bug in the initial ZIP archives was caught, fixed to `0755`, re-verified, and re-uploaded to `v1.1.0-multi-os`.*
+*Every tested Windows and Linux environment verified: `SHA256SUMS.txt` match, archive extraction, `lg-cli status --force-offline` (`Portable Mode: ACTIVE`), valid fixture audits (exit `0`), invalid fixture audit (exit `1`), offline `cutchart` lookup, and deterministic `fix` output. During non-root Linux `unzip` verification, a `0600` directory permission bug in the initial ZIP archives was caught, fixed to `0755`, re-verified, and re-uploaded to `v1.1.0-multi-os`.*
 
 ### Not Yet Tested (Live Execution Pending)
 
 | OS / Platform | Current Verification Status | What Remains Untested |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 / Pro (`x86_64`)** | **Partially verified (static only):** `laser-guard-v1.1.0-windows-x86_64.zip` extraction, `SHA256SUMS.txt`, and `PE32+ x86-64` executable headers verified on Linux host. | **Live Windows execution not yet tested** (no Windows VM or Wine runtime installed on the Linux build/test machine). |
+| **Windows 10 (`x86_64`)** | **Same `PE32+ x86-64` binaries verified live on Windows 11 Pro (`Build 26300.10253`).** | Not yet executed separately on a Windows 10 machine. |
 | **Android / Termux (`aarch64-linux-android`)** | **Partially verified (Linux host):** `laser-guard.bundle` offline `git clone` and `--no-default-features --features ai` Cargo build & tests verified on `x86_64` Linux. | **Live ARM64 Android/Termux hardware execution not yet tested** (no Android emulator / `qemu-aarch64` installed on the test machine). |
 | **macOS (`x86_64` / Apple Silicon `arm64`)** | **Not built or tested.** | No pre-built macOS release binaries; use [Build From Source](#build-from-source) if trying on macOS. |
 
